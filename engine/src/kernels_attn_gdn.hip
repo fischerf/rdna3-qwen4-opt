@@ -85,7 +85,7 @@ __device__ __forceinline__ void wave32_store_q4_0(float val, BlockQ4_0 * dst, in
     const float signed_cand = (av == amax) ? val : 0.0f;
     // Any lane with av == amax gives +/- amax; pick first via __ffsll(__ballot(...))
     const uint64_t mask = __ballot(av == amax);
-    const int winner = (mask != 0) ? (__ffsll(mask) - 1) : 0;
+    const int winner = (mask != 0) ? (__ffsll((unsigned long long)mask) - 1) : 0;
     const float max_s = __shfl(signed_cand, winner, 32);
     const float d = max_s / -8.0f;
     const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
