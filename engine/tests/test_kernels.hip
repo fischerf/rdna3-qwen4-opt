@@ -1,3 +1,4 @@
+#include "qwen4/model_path.hpp"
 #include "qwen4/gguf.hpp"
 #include "qwen4/hip_check.hpp"
 #include "qwen4/kernels.hpp"
@@ -160,7 +161,7 @@ int main() {
     HIP_CHECK(hipStreamCreate(&stream));
 
     qwen4::GgufModelFile gguf;
-    gguf.open("/home/nick/Documents/Models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+    gguf.open(qwen4::default_model_path());
 
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 0.5f);

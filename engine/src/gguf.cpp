@@ -2,14 +2,26 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <regex>
 #include <stdexcept>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <sys/mman.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
 
 namespace qwen4 {
 
@@ -118,12 +130,19 @@ GgufModelFile::~GgufModelFile() {
 
 void GgufModelFile::close() {
     for (auto & s : shards_) {
+#ifdef _WIN32
+        if (s.mmap_base)   UnmapViewOfFile(s.mmap_base);
+        if (s.map_handle)  CloseHandle((HANDLE)s.map_handle);
+        if (s.file_handle) CloseHandle((HANDLE)s.file_handle);
+        s.mmap_base = s.map_handle = s.file_handle = nullptr;
+#else
         if (s.mmap_base && s.mmap_base != MAP_FAILED) {
             munmap(s.mmap_base, s.file_size);
         }
         if (s.fd >= 0) {
             ::close(s.fd);
         }
+#endif
     }
     shards_.clear();
     tensors_.clear();
@@ -160,6 +179,31 @@ void GgufModelFile::open(const std::string & first_shard_path) {
 void GgufModelFile::parse_shard(int shard_idx, const std::string & path) {
     auto & sh = shards_[shard_idx];
     sh.path = path;
+#ifdef _WIN32
+    // Shard 2 holds 10.7 GiB PLE n-gram table accessed by random hash rows: FILE_FLAG_RANDOM_ACCESS = MADV_RANDOM
+    // (no cache-manager read-ahead). Read-only file mapping = mmap(PROT_READ, MAP_PRIVATE).
+    const DWORD flags = FILE_ATTRIBUTE_NORMAL | (shard_idx > 0 ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN);
+    HANDLE fh = CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, flags, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("Failed to open GGUF: " + path + " (Win32 error " + std::to_string(GetLastError()) + ")");
+    }
+    sh.file_handle = fh;
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(fh, &fsz)) {
+        throw std::runtime_error("GetFileSizeEx failed: " + path);
+    }
+    sh.file_size = (size_t)fsz.QuadPart;
+    HANDLE mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mh) {
+        throw std::runtime_error("CreateFileMappingW failed: " + path + " (Win32 error " + std::to_string(GetLastError()) + ")");
+    }
+    sh.map_handle = mh;
+    sh.mmap_base = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    if (!sh.mmap_base) {
+        throw std::runtime_error("MapViewOfFile failed: " + path + " (Win32 error " + std::to_string(GetLastError()) + ")");
+    }
+#else
     sh.fd = ::open(path.c_str(), O_RDONLY);
     if (sh.fd < 0) {
         throw std::runtime_error("Failed to open GGUF: " + path);
@@ -178,6 +222,7 @@ void GgufModelFile::parse_shard(int shard_idx, const std::string & path) {
     if (shard_idx > 0) {
         (void)madvise(sh.mmap_base, sh.file_size, MADV_RANDOM);
     }
+#endif
 
     Cursor c{reinterpret_cast<const uint8_t *>(sh.mmap_base),
              reinterpret_cast<const uint8_t *>(sh.mmap_base) + sh.file_size};
@@ -352,6 +397,34 @@ const GgufTensorInfo & GgufModelFile::require_tensor(const std::string & name) c
 const void * GgufModelFile::tensor_data(const GgufTensorInfo & info) const {
     const auto & sh = shards_.at(info.shard_idx);
     return reinterpret_cast<const uint8_t *>(sh.mmap_base) + info.data_offs;
+}
+
+void GgufModelFile::read_tensor(const GgufTensorInfo & info, void * dst) const {
+    read_tensor_range(info, 0, info.nbytes, dst);
+}
+
+void GgufModelFile::read_tensor_range(const GgufTensorInfo & info, size_t offset, size_t len, void * dst) const {
+    if (offset + len > info.nbytes) throw std::runtime_error("read_tensor_range out of bounds: " + info.name);
+    const auto & sh = shards_.at(info.shard_idx);
+    constexpr size_t kChunk = 64ull << 20; // 64 MiB per read
+    auto * out = static_cast<uint8_t *>(dst);
+    for (size_t done = 0; done < len;) {
+        const size_t want = std::min(kChunk, len - done);
+        const uint64_t off = info.data_offs + offset + done;
+#ifdef _WIN32
+        OVERLAPPED ov{};
+        ov.Offset     = (DWORD)(off & 0xffffffffull);
+        ov.OffsetHigh = (DWORD)(off >> 32);
+        DWORD got = 0;
+        if (!ReadFile((HANDLE)sh.file_handle, out + done, (DWORD)want, &got, &ov) || got == 0) {
+            throw std::runtime_error("ReadFile failed on " + sh.path + " (Win32 error " + std::to_string(GetLastError()) + ")");
+        }
+#else
+        const ssize_t got = ::pread(sh.fd, out + done, want, (off_t)off);
+        if (got <= 0) throw std::runtime_error("pread failed on " + sh.path);
+#endif
+        done += (size_t)got;
+    }
 }
 
 } // namespace qwen4

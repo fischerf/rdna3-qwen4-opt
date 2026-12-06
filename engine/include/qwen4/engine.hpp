@@ -286,9 +286,11 @@ private:
     hipEvent_t    ev_prefill_dma_[2] = {};
     hipEvent_t    ev_prefill_use_[2] = {};
 
-    // Host mmap pointers for embeddings (zero VRAM cost!)
+    // Host pointers for embeddings (zero VRAM cost!). By default they point into RAM copies (host_embd_ram_);
+    // QWEN4_HOST_EMBD=mmap keeps the old behaviour of pointing into the mmap'd GGUF (page faults on the model drive).
     const BlockQ5_K   * h_tok_embd_   = nullptr;
     const BlockIQ4_NL * h_ple_embd_   = nullptr;
+    std::vector<std::unique_ptr<uint8_t[]>> host_embd_ram_;
 
     // Global head weights
     DeviceBuffer d_out_hc_norm_; // F32 [8192]

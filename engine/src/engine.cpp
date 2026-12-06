@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -228,11 +229,66 @@ void Qwen4Engine::invalidate_graphs() {
     }
 }
 
+namespace {
+// Load-time accounting for the [Qwen4Engine] load time line.
+double g_upload_s     = 0.0;
+size_t g_upload_bytes = 0;
+
+// Weight upload through two pinned staging buffers: file reads (ReadFile/pread) into one buffer overlap with the
+// async H2D copy of the other. hipMemcpy straight from the file mapping (pageable, file-backed) runs at only
+// ~190 MB/s with the Windows HIP runtime even when the file is in the OS cache.
+struct UploadStager {
+    static constexpr size_t kChunk = 64ull << 20; // 64 MiB
+    void *     buf[2] = {};
+    hipEvent_t ev[2]  = {};
+    bool       used[2] = {};
+    int        next   = 0;
+
+    bool ready() const { return buf[0] != nullptr; }
+    void init() {
+        for (int i = 0; i < 2; ++i) {
+            HIP_CHECK(hipHostMalloc(&buf[i], kChunk, hipHostMallocDefault));
+            HIP_CHECK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+            used[i] = false;
+        }
+        next = 0;
+    }
+    void release(hipStream_t s) {
+        if (!ready()) return;
+        HIP_CHECK(hipStreamSynchronize(s));
+        for (int i = 0; i < 2; ++i) {
+            (void)hipEventDestroy(ev[i]);
+            (void)hipHostFree(buf[i]);
+            buf[i] = nullptr; ev[i] = nullptr;
+        }
+    }
+    void upload(const GgufModelFile & gguf, const GgufTensorInfo & info, void * dst, hipStream_t s) {
+        for (size_t off = 0; off < info.nbytes; off += kChunk) {
+            const size_t n = std::min(kChunk, info.nbytes - off);
+            const int b = next; next ^= 1;
+            if (used[b]) HIP_CHECK(hipEventSynchronize(ev[b])); // previous copy out of this buffer finished
+            gguf.read_tensor_range(info, off, n, buf[b]);
+            HIP_CHECK(hipMemcpyAsync(static_cast<uint8_t *>(dst) + off, buf[b], n, hipMemcpyHostToDevice, s));
+            HIP_CHECK(hipEventRecord(ev[b], s));
+            used[b] = true;
+        }
+    }
+};
+UploadStager g_stager;
+}
+
 void Qwen4Engine::upload_tensor(const std::string & name, DeviceBuffer & dst, GgmlType * out_type) {
     const auto & info = gguf_.require_tensor(name);
     if (out_type) *out_type = info.type;
     dst.alloc(info.nbytes);
-    HIP_CHECK(hipMemcpy(dst.ptr, gguf_.tensor_data(info), info.nbytes, hipMemcpyHostToDevice));
+    const auto t0 = std::chrono::steady_clock::now();
+    if (g_stager.ready()) {
+        g_stager.upload(gguf_, info, dst.ptr, stream_);
+    } else {
+        HIP_CHECK(hipMemcpy(dst.ptr, gguf_.tensor_data(info), info.nbytes, hipMemcpyHostToDevice));
+    }
+    g_upload_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    g_upload_bytes += info.nbytes;
 }
 
 void Qwen4Engine::load_tensor_pinned(const std::string & name, PinnedBuffer & dst) {
@@ -243,10 +299,16 @@ void Qwen4Engine::load_tensor_pinned(const std::string & name, PinnedBuffer & ds
 
 void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions & opts) {
     opts_ = opts;
+    const auto load_t0 = std::chrono::steady_clock::now();
+    g_upload_s = 0.0;
+    g_upload_bytes = 0;
     VramGuard::assert_safe_idle(0);
 
     HIP_CHECK(hipStreamCreate(&stream_));
     HIP_CHECK(hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking));
+    if (!(std::getenv("QWEN4_STAGED_UPLOAD") && std::getenv("QWEN4_STAGED_UPLOAD")[0] == '0')) {
+        g_stager.init(); // released (after a stream sync) at the end of load()
+    }
     HIP_CHECK(hipEventCreateWithFlags(&ev_router_, hipEventDisableTiming));
     HIP_CHECK(hipEventCreateWithFlags(&ev_dma_,    hipEventDisableTiming));
     HIP_CHECK(hipEventCreateWithFlags(&ev_prefill_start_, hipEventDisableTiming));
@@ -263,15 +325,35 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
                          (gguf_.find_tensor("blk.40.nextn.eh_proj.weight") != nullptr);
     const int n_total_layers = has_mtp ? (n_trunk + 1) : n_trunk;
 
-    // 1. Host mmap pointers for embeddings (0 MiB VRAM!)
+    // 1. Host-resident embeddings (0 MiB VRAM!). They are gathered at random rows for every token, so by default they
+    //    are read once into RAM (sequential reads) instead of being served by page faults from the model drive.
+    const char * embd_mode = std::getenv("QWEN4_HOST_EMBD");
+    const bool embd_in_ram = !(embd_mode && std::string(embd_mode) == "mmap");
+    size_t embd_ram_bytes = 0;
+    const auto embd_t0 = std::chrono::steady_clock::now();
+    auto host_tensor = [&](const GgufTensorInfo & info) -> const void * {
+        if (!embd_in_ram) return gguf_.tensor_data(info);
+        host_embd_ram_.emplace_back(new uint8_t[info.nbytes]);
+        gguf_.read_tensor(info, host_embd_ram_.back().get());
+        embd_ram_bytes += info.nbytes;
+        return host_embd_ram_.back().get();
+    };
+
     const auto & tok_info = gguf_.require_tensor("token_embd.weight");
     if (tok_info.type != GgmlType::Q5_K) throw std::runtime_error("Expected token_embd.weight to be Q5_K");
-    h_tok_embd_ = reinterpret_cast<const BlockQ5_K *>(gguf_.tensor_data(tok_info));
+    h_tok_embd_ = reinterpret_cast<const BlockQ5_K *>(host_tensor(tok_info));
 
     const auto * ple_info = gguf_.find_tensor("per_layer_token_embd.weight");
     if (ple_info) {
         if (ple_info->type != GgmlType::IQ4_NL) throw std::runtime_error("Expected per_layer_token_embd.weight to be IQ4_NL");
-        h_ple_embd_ = reinterpret_cast<const BlockIQ4_NL *>(gguf_.tensor_data(*ple_info));
+        h_ple_embd_ = reinterpret_cast<const BlockIQ4_NL *>(host_tensor(*ple_info));
+    }
+    if (embd_in_ram) {
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - embd_t0).count();
+        std::printf("[engine] host embeddings (token_embd + PLE) loaded into RAM: %.2f GiB in %.1f s (%.0f MB/s)\n",
+                    embd_ram_bytes / 1073741824.0, s, embd_ram_bytes / 1048576.0 / std::max(s, 1e-3));
+    } else {
+        std::printf("[engine] host embeddings served from mmap (QWEN4_HOST_EMBD=mmap)\n");
     }
 
     // 2. Upload global head weights + 32K Infinity-Cache draft LM head
@@ -514,6 +596,12 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
         std::snprintf(ic_buf, sizeof(ic_buf), "%dK", opts_.draft_vocab_size / 1024);
     } else {
         std::snprintf(ic_buf, sizeof(ic_buf), "248K");
+    }
+    g_stager.release(stream_);
+    {
+        const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+        std::printf("[Qwen4Engine] load time %.1f s | weights H2D %.2f GiB in %.1f s (%.0f MB/s)\n", total_s,
+                    g_upload_bytes / 1073741824.0, g_upload_s, g_upload_bytes / 1048576.0 / std::max(g_upload_s, 1e-3));
     }
     std::printf(
         "[Qwen4Engine] Loaded: ctx=%d kv=%s mtp=%s ic_head=%s | resident_moe=%d/%d cached_moe=%d (cache=%d slots = %.0f MiB) | sysfs_vram=%zu/%zu MiB\n",

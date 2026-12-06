@@ -1,3 +1,4 @@
+#include "qwen4/model_path.hpp"
 #include "qwen4/engine.hpp"
 
 #include <algorithm>
@@ -19,7 +20,7 @@ static double cosine_sim(const std::vector<float> & a, const std::vector<float> 
 int main(int argc, char ** argv) {
     const std::string model_path = (argc > 1)
         ? argv[1]
-        : "/home/nick/Documents/Models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+        : qwen4::default_model_path();
 
     qwen4::EngineOptions opts;
     opts.max_ctx           = 4096;

@@ -1,3 +1,4 @@
+#include "qwen4/model_path.hpp"
 #include "qwen4/engine.hpp"
 #include "qwen4/tokenizer.hpp"
 #include "qwen4/vram_guard.hpp"
@@ -472,7 +473,7 @@ void set_cors(httplib::Response & res) {
 } // namespace
 
 int main(int argc, char ** argv) {
-    std::string model_path = "/home/nick/Documents/Models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+    std::string model_path = qwen4::default_model_path();
     std::string alias      = "qwen4-35b-a3b";
     std::string host       = "0.0.0.0";
     int         port       = 8080;

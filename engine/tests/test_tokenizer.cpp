@@ -1,3 +1,4 @@
+#include "qwen4/model_path.hpp"
 #include "qwen4/tokenizer.hpp"
 
 #include <chrono>
@@ -6,7 +7,7 @@
 #include <vector>
 
 int main() {
-    const std::string model = "/home/nick/Documents/Models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+    const std::string model = qwen4::default_model_path();
     auto t0 = std::chrono::steady_clock::now();
     qwen4::Qwen4Tokenizer tok;
     tok.load_from_gguf(model);

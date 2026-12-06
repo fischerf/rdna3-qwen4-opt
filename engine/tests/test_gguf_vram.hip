@@ -1,3 +1,4 @@
+#include "qwen4/model_path.hpp"
 #include "qwen4/gguf.hpp"
 #include "qwen4/hip_check.hpp"
 #include "qwen4/vram_guard.hpp"
@@ -19,7 +20,7 @@ __global__ void saxpy_kernel(float * y, const float * x, float a, int n) {
 int main(int argc, char ** argv) {
     const std::string model_path = argc > 1
         ? argv[1]
-        : "/home/nick/Documents/Models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+        : qwen4::default_model_path();
 
     // 1. Verify HIP device & VRAM safety guard
     hipDeviceProp_t prop {};

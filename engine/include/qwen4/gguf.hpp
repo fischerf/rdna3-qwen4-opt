@@ -21,7 +21,12 @@ struct GgufTensorInfo {
 
 struct GgufShard {
     std::string path;
+#ifdef _WIN32
+    void *      file_handle = nullptr; // HANDLE from CreateFileW
+    void *      map_handle  = nullptr; // HANDLE from CreateFileMappingW
+#else
     int         fd         = -1;
+#endif
     void *      mmap_base  = nullptr;
     size_t      file_size  = 0;
     uint64_t    data_start = 0;
@@ -47,6 +52,12 @@ public:
 
     // Direct pointer into mmap'd shard (for zero-copy reading or hipMemcpy to VRAM/pinned RAM).
     const void * tensor_data(const GgufTensorInfo & info) const;
+
+    // Reads a tensor's bytes into dst with large sequential file reads (not through the mapping), so a cold
+    // table on a slow drive is loaded at full sequential speed instead of by random page faults.
+    void read_tensor(const GgufTensorInfo & info, void * dst) const;
+    // Same for the byte range [offset, offset + len) of a tensor.
+    void read_tensor_range(const GgufTensorInfo & info, size_t offset, size_t len, void * dst) const;
 
     // PLE n-gram hash constants (read from GGUF KV)
     struct PleMeta {

@@ -1,3 +1,4 @@
+#include "qwen4/model_path.hpp"
 #include "qwen4/engine.hpp"
 
 #include <algorithm>
@@ -8,7 +9,7 @@
 #include <vector>
 
 int main(int argc, char ** argv) {
-    std::string model_path = "/home/nick/Documents/Models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+    std::string model_path = qwen4::default_model_path();
     qwen4::EngineOptions opts;
     opts.max_ctx           = 65536;
     opts.kv_type           = qwen4::KvQuantType::Q4_0;

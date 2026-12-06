@@ -11,6 +11,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(HIP REQUIRED)
 find_package(Threads REQUIRED)
 
+if(WIN32)
+    # Native Windows build with the AMD HIP SDK clang (GNU driver, MSVC ABI).
+    # httplib requires Windows 10+ headers; NOMINMAX keeps <windows.h> from breaking std::min/max.
+    add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+endif()
+
 add_library(qwen4_core STATIC
     src/gguf.cpp
     src/vram_guard.cpp
@@ -79,6 +85,9 @@ add_executable(qwen4_hip_server
 )
 target_include_directories(qwen4_hip_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(qwen4_hip_server PRIVATE qwen4_engine Threads::Threads)
+if(WIN32)
+    target_link_libraries(qwen4_hip_server PRIVATE ws2_32)
+endif()
 target_compile_options(qwen4_hip_server PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
