@@ -19,7 +19,11 @@
 #include <unordered_map>
 #include <vector>
 
-using json = nlohmann::json;
+// ordered_json keeps object keys in insertion order. Tool-call arguments must keep the order the
+// model generated them in (and the client sends back): the next request re-renders them, and only a
+// token-identical history lets the engine reuse its KV cache. The tools block is rendered like the
+// chat template's `tojson`, which does not sort keys either.
+using json = nlohmann::ordered_json;
 
 namespace {
 
