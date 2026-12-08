@@ -16,6 +16,8 @@ if(WIN32)
     # httplib requires Windows 10+ headers; NOMINMAX keeps <windows.h> from breaking std::min/max.
     add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 endif()
+# Strip the build machine's source path from __FILE__ / debug info (error messages show engine/src/... instead).
+add_compile_options(-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=engine/)
 
 add_library(qwen4_core STATIC
     src/gguf.cpp
