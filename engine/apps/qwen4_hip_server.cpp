@@ -468,6 +468,20 @@ struct ServerMetrics {
     double last_mtp_acc = 0.0;
 };
 
+// Prompt does not fit the context: answer 400 like OpenAI/vLLM (code context_length_exceeded) before any
+// streaming starts, so clients can compact and retry. The message keeps the engine's wording too.
+bool reject_prompt_too_long(httplib::Response & res, size_t n_prompt, int max_ctx) {
+    if ((long long)n_prompt < (long long)max_ctx - 8) return false;
+    res.status = 400;
+    res.set_content(json{{"error", {
+        {"message", "Prompt length exceeds engine max_ctx: this model's maximum context length is " +
+                    std::to_string(max_ctx) + " tokens, but the prompt has " + std::to_string(n_prompt) + " tokens."},
+        {"type", "invalid_request_error"},
+        {"param", "messages"},
+        {"code", "context_length_exceeded"}}}}.dump(), "application/json");
+    return true;
+}
+
 void set_cors(httplib::Response & res) {
     res.set_header("Access-Control-Allow-Origin", "*");
     res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
@@ -855,6 +869,7 @@ int main(int argc, char ** argv) {
 
         const auto prompt_ids = format_qwen4_chat_tokens(
             tokenizer, body["messages"], active_tools, effort, preserve_thinking);
+        if (reject_prompt_too_long(res, prompt_ids.size(), opts.max_ctx)) return;
         const std::vector<int32_t> stop_ids = {tokenizer.eos_id(), tokenizer.eot_id(), tokenizer.im_end_id()};
         const int32_t think_end_id = tokenizer.think_end();
         const int32_t tc_start_id  = tokenizer.token_id("<tool_call>");
@@ -1148,6 +1163,7 @@ int main(int argc, char ** argv) {
         const std::string req_id = make_req_id("cmpl");
         const int64_t created = unix_now();
         const auto prompt_ids = tokenizer.encode(prompt, true);
+        if (reject_prompt_too_long(res, prompt_ids.size(), opts.max_ctx)) return;
         const std::vector<int32_t> stop_ids = {tokenizer.eos_id(), tokenizer.eot_id(), tokenizer.im_end_id()};
 
         if (!stream) {

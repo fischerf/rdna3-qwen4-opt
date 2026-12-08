@@ -235,6 +235,24 @@ void launch_ple_inject(
 // Pre-allocate small internal scratch buffers before any hipGraph capture
 void init_attn_gdn_scratch();
 
+// Allocate the multi-block argmax scratch (call once before any hipGraph capture).
+void init_argmax_scratch();
+
+// Argmax of T consecutive rows of length V (row stride V) -> out_ids[0..T) in ONE launch (T <= 8).
+void launch_argmax_rows_f32(const float * logits, int V, int T, int32_t * out_ids, hipStream_t stream);
+
+// Zero-copy upload of up to 4 segments: the kernel reads pinned host memory (device-visible pointers from
+// hipHostGetDevicePointer) and writes device memory. Sizes must be multiples of 4 bytes.
+void launch_copy_from_host(const void * const * src_dev, void * const * dst, const size_t * bytes, int n_seg,
+                           hipStream_t stream);
+
+// Profiling: one thread writes the GPU wall clock (hipDeviceAttributeWallClockRate, 100 MHz) to *slot.
+void launch_timestamp(uint64_t * slot, hipStream_t stream);
+
+// Embedding rows: dst[t, 0..H) = dequant(table row ids[t]) for t < T (ids in device memory, hipGraph-safe).
+void launch_get_rows_q5_k(const BlockQ5_K * table, const int32_t * ids, float * dst, int H, int T,
+                          hipStream_t stream);
+
 // Fast Argmax on GPU logits [V] -> int32_t token ID (1 WG, ~2 us for V=32K, ~12 us for V=248K!)
 void launch_argmax_f32(
     const float * logits, int32_t * out_id, float * out_val, int V, hipStream_t stream);

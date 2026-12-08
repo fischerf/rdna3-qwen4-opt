@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -133,6 +134,14 @@ public:
     const EngineStats & stats() const { return stats_; }
     void set_profile(bool enable) { profile_enabled_ = enable; prof_ = {}; }
     const ProfileBreakdown & profile() const { return prof_; }
+
+    // Per-kernel GPU timing (also enabled by env QWEN4_KPROF=1 at load): forces eager dispatch (no hipGraph),
+    // records a hipEvent after every kernel launch and accumulates GPU time per (phase, kernel tag).
+    // Eager dispatch adds host launch gaps, so absolute step times are higher than with hipGraph; use it for the split.
+    void set_kernel_profile(bool enable);
+    bool kernel_profile() const { return kp_.on; }
+    void reset_kernel_profile();
+    void print_kernel_profile() const;
 
 private:
     struct LayerWeights {
@@ -270,8 +279,12 @@ private:
     void run_cached_moe(int il, int T, bool router_already_copied = false);
     void prefetch_moe_layer_async(int il, int buf_idx);
     void prefill_mtp_chunk(int pos0, int chunk);
+    // token >= 0: host token id; token < 0: chained (GPU table only) = previous step's argmax in d_mtp_tok_.
+    // sync_result = false: don't wait for / return the argmax (stochastic drafts sample on the host anyway).
     int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
-                               bool compute_logits = true);
+                               bool compute_logits = true, bool sync_result = true);
+    // Greedy draft chain of k tokens starting from d_h_mtp_a_ (one host sync for the whole chain with the GPU table).
+    void run_mtp_draft_chain_greedy(int32_t first_token, int k, int pos_mtp0, int32_t * out_tokens);
     void restore_recurrent_snapshot(int snap_idx);
     void invalidate_graphs();
 
@@ -298,6 +311,12 @@ private:
     DeviceBuffer d_out_hc_up_;   // Q8_0 [256, 8192]
     DeviceBuffer d_output_w_;    // Q6_K [2048, 248320]
     DeviceBuffer d_draft_head_w_;// Q6_K [2048, 32768] (52.5 MiB -> fits in 80 MiB Infinity Cache!)
+    // GPU copy of token_embd (Q5_K, 333 MiB) for the MTP draft chain (QWEN4_GPU_TOKEMBD=0 disables it)
+    DeviceBuffer d_tok_embd_;
+    DeviceBuffer d_mtp_tok_;     // [1] int32_t: draft input token / draft argmax output (chained)
+    PinnedBuffer h_mtp_tok_pin_; // [16] H2D ring + [16] draft results
+    bool         gpu_tok_embd_ = false;
+    uint32_t     mtp_tok_ring_ = 0;
 
     std::vector<LayerWeights> layers_; // 40 trunk + 1 optional blk.40 MTP
     MtpExtraWeights           mtp_w_;
@@ -337,6 +356,19 @@ private:
     PinnedBuffer h_router_ids_pin_;// [kCachedPtrStride] int32_t
     PinnedBuffer h_exp_ptrs_pin_;  // 3 * [kCachedPtrStride] void*
     PinnedBuffer h_argmax_pin_;    // [kMaxT] int32_t
+    PinnedBuffer h_small_pin_;     // [16] int32_t: pos0 staging for the zero-copy upload
+
+    // Zero-copy uploads (QWEN4_ZERO_COPY=0 falls back to hipMemcpyAsync H2D)
+    bool zero_copy_upload_ = true;
+    std::map<const void *, void *> host_dev_ptrs_;
+    const void * dev_ptr(const PinnedBuffer & b) {
+        auto it = host_dev_ptrs_.find(b.ptr);
+        if (it != host_dev_ptrs_.end()) return it->second;
+        void * d = nullptr;
+        HIP_CHECK(hipHostGetDevicePointer(&d, b.ptr, 0));
+        host_dev_ptrs_[b.ptr] = d;
+        return d;
+    }
 
     // Shared scratch pools for mutually-exclusive large [kPrefillT, 8192/12288] intermediates (saves 96 MiB!)
     DeviceBuffer d_pool_a_;        // [kPrefillT, 12288] F32 -> qkvz / q_full / ple_key / hc_gate / mtp_h_in
@@ -417,6 +449,26 @@ private:
     bool use_hip_graph_ = false;
     bool profile_enabled_ = false;
     ProfileBreakdown prof_;
+
+    struct KernelProfiler {
+        struct Acc { double ms = 0.0; uint64_t calls = 0; };
+        bool on = false;
+        bool active = false;                 // between kp_begin and kp_end
+        static constexpr size_t kSlots = 8192;
+        std::string phase;
+        DeviceBuffer d_ts;                   // [kSlots] uint64 GPU wall-clock stamps
+        PinnedBuffer h_ts;
+        int ts_khz = 100000;
+        std::vector<const char *> tag;
+        size_t n = 0;
+        std::map<std::string, std::map<std::string, Acc>> acc; // phase -> tag -> GPU time
+        std::map<std::string, Acc> steps;                       // phase -> total GPU time of the step
+    };
+    KernelProfiler kp_;
+    void kp_begin(const std::string & phase);
+    void kp_mark(const char * tag) { if (kp_.active) kp_mark_impl(tag); }
+    void kp_mark_impl(const char * tag);
+    void kp_end();
 };
 
 } // namespace qwen4

@@ -3377,4 +3377,34 @@ void launch_moe_q4_k_down_reduce_ptrs(
                        down_ptrs, act_q8, expert_weights, shared_out, out, M, K, n_used);
 }
 
+// Embedding gather + Q5_K dequant on the GPU. Token ids are read from device memory, so the kernel
+// can consume an argmax written by a previous kernel (no host round trip) and is hipGraph-safe.
+// One block per token, one thread per output element (H = 2048 -> 8 Q5_K super-blocks per row).
+__global__ void kernel_get_rows_q5_k(const BlockQ5_K * __restrict__ table, const int32_t * __restrict__ ids,
+                                     float * __restrict__ dst, int H) {
+    const int t   = blockIdx.x;
+    const int tok = ids[t];
+    const BlockQ5_K * row = table + (size_t)tok * (H / 256);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        const BlockQ5_K & blk = row[i >> 8];
+        const int w  = i & 255;
+        const int j  = w >> 6;            // 64-wide chunk 0..3
+        const int hi = (w >> 5) & 1;      // second 32 of the chunk uses the high nibble
+        const int l  = w & 31;
+        uint8_t sc, m;
+        get_scale_min_k4_dev(2 * j + hi, blk.scales, sc, m);
+        const float d    = fp16_to_f32(blk.d) * (float)sc;
+        const float mn   = fp16_to_f32(blk.dmin) * (float)m;
+        const uint8_t q  = blk.qs[j * 32 + l];
+        const int     lo = hi ? (q >> 4) : (q & 0xF);
+        const int     hb = (blk.qh[l] >> (2 * j + hi)) & 1;
+        dst[(size_t)t * H + i] = d * (float)(lo + (hb << 4)) - mn;
+    }
+}
+
+void launch_get_rows_q5_k(const BlockQ5_K * table, const int32_t * ids, float * dst, int H, int T,
+                          hipStream_t stream) {
+    hipLaunchKernelGGL(kernel_get_rows_q5_k, dim3(T), dim3(256), 0, stream, table, ids, dst, H);
+}
+
 } // namespace qwen4

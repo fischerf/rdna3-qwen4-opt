@@ -2,7 +2,9 @@
 #include "qwen4/hip_check.hpp"
 
 #include <hip/hip_fp16.h>
+#include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace qwen4 {
 
@@ -399,75 +401,6 @@ void kernel_mtp_eh_concat_q8(
 }
 
 __global__ __launch_bounds__(256)
-void kernel_argmax_f32(
-    const float * __restrict__ logits,
-    int32_t * __restrict__ out_id,
-    float * __restrict__ out_val,
-    int V)
-{
-    __shared__ float   s_val[256];
-    __shared__ int32_t s_idx[256];
-    const int tid = threadIdx.x;
-    float best_v = -1e30f;
-    int32_t best_i = 0;
-    for (int i = tid; i < V; i += 256) {
-        const float v = logits[i];
-        if (v > best_v) { best_v = v; best_i = i; }
-    }
-    s_val[tid] = best_v;
-    s_idx[tid] = best_i;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
-            s_val[tid] = s_val[tid + stride];
-            s_idx[tid] = s_idx[tid + stride];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        *out_id = s_idx[0];
-        if (out_val) *out_val = s_val[0];
-    }
-}
-
-__global__ __launch_bounds__(256)
-void kernel_argmax_batch_reset_f32(
-    const float * __restrict__ logits,
-    int32_t * __restrict__ out_ids,
-    float * __restrict__ out_vals,
-    uint32_t * __restrict__ out_counts,
-    int V)
-{
-    __shared__ float   s_val[256];
-    __shared__ int32_t s_idx[256];
-    const int tok = blockIdx.x;
-    const int tid = threadIdx.x;
-    const float * row = logits + (size_t)tok * V;
-
-    float best_v = -1e30f;
-    int32_t best_i = 0;
-    for (int i = tid; i < V; i += 256) {
-        const float v = row[i];
-        if (v > best_v) { best_v = v; best_i = i; }
-    }
-    s_val[tid] = best_v;
-    s_idx[tid] = best_i;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
-            s_val[tid] = s_val[tid + stride];
-            s_idx[tid] = s_idx[tid + stride];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        out_ids[tok]    = s_idx[0];
-        out_vals[tok]   = s_val[0];
-        out_counts[tok] = 0u;
-    }
-}
-
-__global__ __launch_bounds__(256)
 void kernel_collect_logit_candidates_f32(
     const float * __restrict__ logits,
     const float * __restrict__ max_vals,
@@ -564,17 +497,172 @@ void launch_moe_router_topk8(
                        logits_scratch, out_ids, out_weights, n_expert);
 }
 
+__global__ void kernel_timestamp(uint64_t * slot) {
+    *slot = wall_clock64();
+}
+
+void launch_timestamp(uint64_t * slot, hipStream_t stream) {
+    hipLaunchKernelGGL(kernel_timestamp, dim3(1), dim3(1), 0, stream, slot);
+}
+
+// ----------------------------------------------------------------------------
+// Multi-block argmax: kArgmaxBlocks blocks per row scan the row, the last block to finish (atomic ticket)
+// reduces the per-block partials. One launch, ~10x faster than the former 1-workgroup scan (218 us for 248K).
+// Ties resolve to the lowest index. Rows of one launch use separate partial/ticket slots.
+// ----------------------------------------------------------------------------
+namespace {
+
+constexpr int kArgmaxBlocks  = 64;
+constexpr int kArgmaxMaxRows = 8;
+
+struct ArgmaxScratch {
+    float    * vals    = nullptr; // [kArgmaxMaxRows * kArgmaxBlocks]
+    int32_t  * idxs    = nullptr;
+    uint32_t * tickets = nullptr; // [kArgmaxMaxRows], self-resetting
+    void ensure() {
+        if (vals) return;
+        HIP_CHECK(hipMalloc(&vals, kArgmaxMaxRows * kArgmaxBlocks * sizeof(float)));
+        HIP_CHECK(hipMalloc(&idxs, kArgmaxMaxRows * kArgmaxBlocks * sizeof(int32_t)));
+        HIP_CHECK(hipMalloc(&tickets, kArgmaxMaxRows * sizeof(uint32_t)));
+        HIP_CHECK(hipMemset(tickets, 0, kArgmaxMaxRows * sizeof(uint32_t)));
+    }
+};
+ArgmaxScratch g_argmax;
+
+__device__ __forceinline__ bool argmax_better(float v, int32_t i, float bv, int32_t bi) {
+    return v > bv || (v == bv && i < bi);
+}
+
+__device__ __forceinline__ void argmax_block_reduce(float & v, int32_t & i, float * s_val, int32_t * s_idx) {
+    const int tid = threadIdx.x;
+    s_val[tid] = v;
+    s_idx[tid] = i;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && argmax_better(s_val[tid + stride], s_idx[tid + stride], s_val[tid], s_idx[tid])) {
+            s_val[tid] = s_val[tid + stride];
+            s_idx[tid] = s_idx[tid + stride];
+        }
+        __syncthreads();
+    }
+    v = s_val[0];
+    i = s_idx[0];
+}
+
+// grid (kArgmaxBlocks, rows), block 256. Row r reads logits + r * row_stride.
+__global__ __launch_bounds__(256)
+void kernel_argmax_multi_f32(
+    const float * __restrict__ logits, size_t row_stride, int V,
+    int32_t * __restrict__ out_ids, float * __restrict__ out_vals, uint32_t * __restrict__ out_counts,
+    float * __restrict__ part_val, int32_t * __restrict__ part_idx, uint32_t * __restrict__ tickets)
+{
+    __shared__ float   s_val[256];
+    __shared__ int32_t s_idx[256];
+    __shared__ bool    s_last;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float * x = logits + (size_t)row * row_stride;
+
+    float bv = -__builtin_huge_valf();
+    int32_t bi = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + tid; i < V; i += kArgmaxBlocks * 256) {
+        const float v = x[i];
+        if (argmax_better(v, i, bv, bi)) { bv = v; bi = i; }
+    }
+    argmax_block_reduce(bv, bi, s_val, s_idx);
+
+    if (tid == 0) {
+        part_val[row * kArgmaxBlocks + blockIdx.x] = bv;
+        part_idx[row * kArgmaxBlocks + blockIdx.x] = bi;
+        __threadfence();
+        const uint32_t ticket = atomicAdd(&tickets[row], 1u);
+        s_last = (ticket == kArgmaxBlocks - 1);
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    __threadfence();
+    bv = -__builtin_huge_valf();
+    bi = 0x7fffffff;
+    if (tid < kArgmaxBlocks) {
+        bv = ((volatile const float *)part_val)[row * kArgmaxBlocks + tid];
+        bi = ((volatile const int32_t *)part_idx)[row * kArgmaxBlocks + tid];
+    }
+    argmax_block_reduce(bv, bi, s_val, s_idx);
+    if (tid == 0) {
+        out_ids[row] = bi;
+        if (out_vals)   out_vals[row]   = bv;
+        if (out_counts) out_counts[row] = 0u;
+        tickets[row] = 0u; // ready for the next launch (kernels on a stream are serialized)
+    }
+}
+
+struct HostCopyArgs {
+    const uint32_t * src[4];
+    uint32_t       * dst[4];
+    int              n[4];
+};
+
+// Zero-copy upload: read pinned host memory directly from the kernel (~13 us for 16 KB) instead of an SDMA
+// hipMemcpyAsync H2D, which costs ~110-200 us on the GPU timeline on Windows (engine-hip/microbench/h2d_small.hip).
+__global__ __launch_bounds__(256)
+void kernel_copy_from_host(HostCopyArgs a) {
+    const int seg = blockIdx.y;
+    const uint32_t * __restrict__ src = a.src[seg];
+    uint32_t * __restrict__ dst = a.dst[seg];
+    const int n = a.n[seg];
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) dst[i] = src[i];
+}
+
+} // namespace
+
+void init_argmax_scratch() {
+    g_argmax.ensure();
+}
+
+void launch_copy_from_host(const void * const * src_dev, void * const * dst, const size_t * bytes, int n_seg,
+                           hipStream_t stream) {
+    if (n_seg <= 0) return;
+    if (n_seg > 4) throw std::runtime_error("launch_copy_from_host: at most 4 segments");
+    HostCopyArgs a{};
+    int max_words = 0;
+    for (int s = 0; s < n_seg; ++s) {
+        if (bytes[s] % 4 != 0) throw std::runtime_error("launch_copy_from_host: size must be a multiple of 4");
+        a.src[s] = static_cast<const uint32_t *>(src_dev[s]);
+        a.dst[s] = static_cast<uint32_t *>(dst[s]);
+        a.n[s]   = (int)(bytes[s] / 4);
+        max_words = std::max(max_words, a.n[s]);
+    }
+    const int blocks = std::max(1, std::min(64, (max_words + 255) / 256));
+    hipLaunchKernelGGL(kernel_copy_from_host, dim3(blocks, n_seg), dim3(256), 0, stream, a);
+}
+
 void launch_argmax_f32(
     const float * logits, int32_t * out_id, float * out_val, int V, hipStream_t stream) {
-    hipLaunchKernelGGL(kernel_argmax_f32, dim3(1), dim3(256), 0, stream, logits, out_id, out_val, V);
+    g_argmax.ensure();
+    hipLaunchKernelGGL(kernel_argmax_multi_f32, dim3(kArgmaxBlocks, 1), dim3(256), 0, stream,
+                       logits, (size_t)V, V, out_id, out_val, (uint32_t *)nullptr,
+                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets);
+}
+
+void launch_argmax_rows_f32(
+    const float * logits, int V, int T, int32_t * out_ids, hipStream_t stream) {
+    g_argmax.ensure();
+    if (T > kArgmaxMaxRows) throw std::runtime_error("launch_argmax_rows_f32: too many rows");
+    hipLaunchKernelGGL(kernel_argmax_multi_f32, dim3(kArgmaxBlocks, T), dim3(256), 0, stream,
+                       logits, (size_t)V, V, out_ids, (float *)nullptr, (uint32_t *)nullptr,
+                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets);
 }
 
 void launch_logit_candidates_f32(
     const float * logits, int V, int T, float margin, int max_cands,
     int32_t * out_argmax, float * out_max_val,
     LogitCandidate * out_cands, uint32_t * out_counts, hipStream_t stream) {
-    hipLaunchKernelGGL(kernel_argmax_batch_reset_f32, dim3(T), dim3(256), 0, stream,
-                       logits, out_argmax, out_max_val, out_counts, V);
+    g_argmax.ensure();
+    if (T > kArgmaxMaxRows) throw std::runtime_error("launch_logit_candidates_f32: too many rows");
+    hipLaunchKernelGGL(kernel_argmax_multi_f32, dim3(kArgmaxBlocks, T), dim3(256), 0, stream,
+                       logits, (size_t)V, V, out_argmax, out_max_val, out_counts,
+                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets);
     hipLaunchKernelGGL(kernel_collect_logit_candidates_f32, dim3(64, T), dim3(256), 0, stream,
                        logits, out_max_val, out_cands, out_counts, V, margin, max_cands);
 }

@@ -23,6 +23,7 @@ int main(int argc, char ** argv) {
     bool use_graph = true;
     bool do_profile = true;
     bool do_prefill_bench = false;
+    int  kprof_tokens = 0;          // --kprof N: per-kernel GPU profile (T=1, MTP verify/draft, prefill) and exit
     std::string workload = "both"; // code | prose | both
 
     for (int i = 1; i < argc; ++i) {
@@ -42,6 +43,7 @@ int main(int argc, char ** argv) {
         else if (a == "--prefill-bench") do_prefill_bench = true;
         else if (a == "--vram-margin" && i + 1 < argc) opts.vram_margin_mib = (size_t)std::atoi(argv[++i]);
         else if (a == "--workload" && i + 1 < argc) workload = argv[++i];
+        else if (a == "--kprof" && i + 1 < argc) kprof_tokens = std::atoi(argv[++i]);
     }
 
     qwen4::Qwen4Engine engine;
@@ -60,6 +62,50 @@ int main(int argc, char ** argv) {
         248045, 846, 198, 7734, 264, 4101, 12654, 7873, 314, 10562, 17885, 10620, 8, 440, 913,
         29642, 321, 4479, 889, 13, 248046, 198, 248045, 74455, 198, 248068, 198, 248069, 198
     };
+
+    if (kprof_tokens > 0) {
+        // Warm up (kernel JIT, caches) without profiling, then profile each phase separately.
+        engine.set_kernel_profile(false);
+        engine.reset_kv_and_state();
+        engine.prefill(prompt_code);
+        double warm_ms = 0;
+        (void)engine.generate_greedy_t1(engine.argmax_trunk(0), 16, warm_ms);
+
+        std::printf("\n=== Kernel profile: T=1 decode, %d tokens (code prompt) ===\n", kprof_tokens);
+        engine.reset_kv_and_state();
+        engine.prefill(prompt_code);
+        int32_t tok0 = engine.argmax_trunk(0);
+        engine.reset_kernel_profile();
+        engine.set_kernel_profile(true);
+        double ms = 0;
+        (void)engine.generate_greedy_t1(tok0, kprof_tokens, ms);
+        engine.set_kernel_profile(false);
+        engine.print_kernel_profile();
+
+        if (n_draft > 0) {
+            std::printf("\n=== Kernel profile: MTP-%d, %d tokens (code prompt) ===\n", n_draft, kprof_tokens);
+            engine.reset_kv_and_state();
+            engine.prefill(prompt_code);
+            tok0 = engine.argmax_trunk(0);
+            engine.reset_kernel_profile();
+            engine.set_kernel_profile(true);
+            qwen4::MtpStats st;
+            (void)engine.generate_greedy_mtp(tok0, kprof_tokens, n_draft, st);
+            engine.set_kernel_profile(false);
+            engine.print_kernel_profile();
+        }
+
+        std::printf("\n=== Kernel profile: prefill 2048 tokens ===\n");
+        std::vector<int32_t> pp(2048);
+        for (int i = 0; i < 2048; ++i) pp[i] = prompt_code[i % prompt_code.size()];
+        engine.reset_kv_and_state();
+        engine.reset_kernel_profile();
+        engine.set_kernel_profile(true);
+        engine.prefill(pp);
+        engine.set_kernel_profile(false);
+        engine.print_kernel_profile();
+        return 0;
+    }
 
     if (do_prefill_bench) {
         std::printf("\n=== Prefill (PP / TTFT) Benchmark (ctx=%d, kv=%s) ===\n",
