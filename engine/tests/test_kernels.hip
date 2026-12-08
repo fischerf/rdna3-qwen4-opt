@@ -183,15 +183,16 @@ int main() {
                     name, cos, max_abs, us, gbps, ok ? "PASS" : "FAIL");
     };
 
-    // 1. Q8_0 GEMV: blk.3.attn_q.weight (2048 -> 8192) T=1 & T=4
-    {
-        const auto & ti = gguf.require_tensor("blk.3.attn_q.weight");
+    // 1. Q8_0 GEMV: attn_q (2048 -> 8192), ssm_out (4096 -> 2048), hc down_inject (8192 -> 260)
+    for (const char * tname : {"blk.3.attn_q.weight", "blk.0.ssm_out.weight", "blk.0.hc_attn_down_inject.weight"}) {
+        const auto & ti = gguf.require_tensor(tname);
         const int K = (int)ti.ne[0], M = (int)ti.ne[1];
         qwen4::DeviceBuffer d_w(ti.nbytes);
         HIP_CHECK(hipMemcpy(d_w.ptr, gguf.tensor_data(ti), ti.nbytes, hipMemcpyHostToDevice));
         const auto * h_w = reinterpret_cast<const qwen4::BlockQ8_0 *>(gguf.tensor_data(ti));
 
         for (int T : {1, 4, 64}) {
+            if (T == 64 && M != 8192) continue;
             auto h_x = make_x(K, T);
             qwen4::DeviceBuffer d_x(h_x.size() * sizeof(float));
             qwen4::DeviceBuffer d_xq8((size_t)T * (K / 32) * sizeof(qwen4::BlockQ8_1));
@@ -215,7 +216,7 @@ int main() {
             double us = bench_us(stream, [&]() {
                 qwen4::launch_gemv_q8_0(d_w.as<qwen4::BlockQ8_0>(), d_xq8.as<qwen4::BlockQ8_1>(), d_y.as<float>(), M, K, T, 0.5f, stream);
             });
-            char lbl[64]; std::snprintf(lbl, sizeof(lbl), "Q8_0 GEMV 2048->8192 T=%d", T);
+            char lbl[64]; std::snprintf(lbl, sizeof(lbl), "Q8_0 GEMV %d->%d T=%d", K, M, T);
             check(lbl, ref, got, 0.9990, us, (double)ti.nbytes / 1e9);
         }
     }
@@ -434,6 +435,13 @@ int main() {
         const double t1_gb = 8.0 * (double)(tg.nbytes + tu.nbytes + td.nbytes) / 256.0 / 1e9;
         std::printf("%-34s | (T=1 single-token)        | %7.2f us | %6.1f GB/s | INFO\n",
                     "MoE Full FFN (T=1, 8 experts)", us_t1, t1_gb / (us_t1 * 1e-6));
+        {   // correctness of the T=1 path (token 0 of the T=4 reference)
+            std::vector<float> got_t1((size_t)T * K);
+            HIP_CHECK(hipMemcpy(got_t1.data(), d_out.ptr, d_out.bytes, hipMemcpyDeviceToHost));
+            std::vector<float> ref0(ref.begin(), ref.begin() + K), got0(got_t1.begin(), got_t1.begin() + K);
+            check("MoE Full FFN (T=1 vs ref tok 0)", ref0, got0, 0.9980, us_t1, t1_gb);
+            std::printf("  T=1 tok0 checksum %.9g %.9g %.9g\n", got0[0], got0[1000], got0[2047]);
+        }
 
         // Expert-grouped MoE prefill accuracy check (reusing the T=4 CPU reference!)
         qwen4::DeviceBuffer d_cnt(256 * sizeof(int32_t)), d_off(256 * sizeof(int32_t)), d_gslots(T * n_used * sizeof(int32_t));
@@ -498,6 +506,144 @@ int main() {
         });
         if (!id_ok) all_ok = false;
         check("Fused Router 256->Top8 (ids OK)", r_ews, g_ews, 0.99999, us_rt, (double)tr.nbytes / 1e9);
+    }
+
+    // Shared expert Q8_0 gate + up + SwiGLU -> Q8_1 (blk.0, M=512, K=2048), T = 1, 4 vs CPU reference
+    {
+        qwen4::init_argmax_scratch();
+        const auto & tg = gguf.require_tensor("blk.0.ffn_gate_shexp.weight");
+        const auto & tu = gguf.require_tensor("blk.0.ffn_up_shexp.weight");
+        const int K = (int)tg.ne[0], M = (int)tg.ne[1];
+        qwen4::DeviceBuffer d_wg(tg.nbytes), d_wu(tu.nbytes);
+        HIP_CHECK(hipMemcpy(d_wg.ptr, gguf.tensor_data(tg), tg.nbytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_wu.ptr, gguf.tensor_data(tu), tu.nbytes, hipMemcpyHostToDevice));
+        const auto * h_wg = reinterpret_cast<const qwen4::BlockQ8_0 *>(gguf.tensor_data(tg));
+        const auto * h_wu = reinterpret_cast<const qwen4::BlockQ8_0 *>(gguf.tensor_data(tu));
+        for (int T : {1, 4}) {
+            auto h_x = make_x(K, T);
+            qwen4::DeviceBuffer d_x(h_x.size() * 4), d_xq8((size_t)T * (K / 32) * sizeof(qwen4::BlockQ8_1));
+            qwen4::DeviceBuffer d_y((size_t)T * (M / 32) * sizeof(qwen4::BlockQ8_1));
+            HIP_CHECK(hipMemcpy(d_x.ptr, h_x.data(), d_x.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_quantize_q8_1(d_x.as<float>(), d_xq8.as<qwen4::BlockQ8_1>(), K, T, stream);
+            qwen4::launch_gemv_q8_0_swiglu(d_wg.as<qwen4::BlockQ8_0>(), d_wu.as<qwen4::BlockQ8_0>(), d_xq8.as<qwen4::BlockQ8_1>(),
+                                           nullptr, d_y.as<qwen4::BlockQ8_1>(), M, K, T, stream);
+            std::vector<qwen4::BlockQ8_1> hy((size_t)T * (M / 32));
+            HIP_CHECK(hipMemcpy(hy.data(), d_y.ptr, d_y.bytes, hipMemcpyDeviceToHost));
+            std::vector<float> got((size_t)T * M), ref((size_t)T * M), rg(K), ru(K);
+            long long qsum = 0;
+            for (int t = 0; t < T; ++t)
+                for (int m = 0; m < M; ++m) {
+                    const auto & b = hy[(size_t)t * (M / 32) + m / 32];
+                    got[(size_t)t * M + m] = fp16_cpu(b.d) * b.qs[m % 32];
+                    qsum += (long long)b.qs[m % 32] * (m + 1);
+                    dequant_q8_0_row(h_wg + (size_t)m * (K / 32), rg.data(), K);
+                    dequant_q8_0_row(h_wu + (size_t)m * (K / 32), ru.data(), K);
+                    double g = 0, u = 0;
+                    for (int k = 0; k < K; ++k) { g += rg[k] * h_x[(size_t)t * K + k]; u += ru[k] * h_x[(size_t)t * K + k]; }
+                    ref[(size_t)t * M + m] = silu_cpu((float)g) * (float)u;
+                }
+            double us = bench_us(stream, [&]() {
+                qwen4::launch_gemv_q8_0_swiglu(d_wg.as<qwen4::BlockQ8_0>(), d_wu.as<qwen4::BlockQ8_0>(), d_xq8.as<qwen4::BlockQ8_1>(),
+                                               nullptr, d_y.as<qwen4::BlockQ8_1>(), M, K, T, stream);
+            });
+            char name[64];
+            std::snprintf(name, sizeof(name), "Shexp Q8_0 gate+up+SwiGLU T=%d", T);
+            check(name, ref, got, 0.999, us, (double)(tg.nbytes + tu.nbytes) / 1e9);
+            std::printf("  shexp T=%d q8 checksum %lld\n", T, qsum);
+        }
+    }
+
+    // Single-launch router (logits + top-8 + shared-expert gate logit) vs the 2-kernel router, T = 1, 4, 64,
+    // 200 repetitions each (catches ticket races).
+    {
+        qwen4::init_argmax_scratch();
+        const auto & tr = gguf.require_tensor("blk.0.ffn_gate_inp.weight");
+        const auto & tg = gguf.require_tensor("blk.0.ffn_gate_inp_shexp.weight");
+        const int K = (int)tr.ne[0], E = (int)tr.ne[1];
+        qwen4::DeviceBuffer d_wr(tr.nbytes), d_wg(tg.nbytes);
+        HIP_CHECK(hipMemcpy(d_wr.ptr, gguf.tensor_data(tr), tr.nbytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_wg.ptr, gguf.tensor_data(tg), tg.nbytes, hipMemcpyHostToDevice));
+        const float * h_wg = reinterpret_cast<const float *>(gguf.tensor_data(tg));
+        for (int T : {1, 4, 64}) {
+            auto h_x = make_x(K, T);
+            qwen4::DeviceBuffer d_x(h_x.size() * sizeof(float)), d_logits((size_t)T * E * sizeof(float));
+            qwen4::DeviceBuffer d_ids0(T * 8 * sizeof(int32_t)), d_ews0(T * 8 * sizeof(float));
+            qwen4::DeviceBuffer d_ids1(T * 8 * sizeof(int32_t)), d_ews1(T * 8 * sizeof(float)), d_gate(T * sizeof(float));
+            HIP_CHECK(hipMemcpy(d_x.ptr, h_x.data(), d_x.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_moe_router_topk8(d_wr.as<float>(), d_x.as<float>(), d_logits.as<float>(), d_ids0.as<int32_t>(), d_ews0.as<float>(), K, E, T, stream);
+            std::vector<int32_t> ids0(T * 8), ids1(T * 8); std::vector<float> ews0(T * 8), ews1(T * 8), gate(T);
+            HIP_CHECK(hipMemcpy(ids0.data(), d_ids0.ptr, ids0.size() * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(ews0.data(), d_ews0.ptr, ews0.size() * 4, hipMemcpyDeviceToHost));
+            int bad_ids = 0; float max_ew = 0.0f, max_g = 0.0f;
+            for (int rep = 0; rep < 200; ++rep) {
+                HIP_CHECK(hipMemset(d_ids1.ptr, 0xFF, d_ids1.bytes));
+                qwen4::launch_moe_router_fused(d_wr.as<float>(), d_x.as<float>(), d_logits.as<float>(), d_ids1.as<int32_t>(), d_ews1.as<float>(),
+                                               d_wg.as<float>(), d_gate.as<float>(), K, E, T, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+                HIP_CHECK(hipMemcpy(ids1.data(), d_ids1.ptr, ids1.size() * 4, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(ews1.data(), d_ews1.ptr, ews1.size() * 4, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(gate.data(), d_gate.ptr, gate.size() * 4, hipMemcpyDeviceToHost));
+                for (int i = 0; i < T * 8; ++i) {
+                    if (ids0[i] != ids1[i]) ++bad_ids;
+                    max_ew = std::max(max_ew, std::fabs(ews0[i] - ews1[i]));
+                }
+                for (int t = 0; t < T; ++t) {
+                    double g = 0; for (int k = 0; k < K; ++k) g += (double)h_wg[k] * h_x[(size_t)t * K + k];
+                    max_g = std::max(max_g, (float)std::fabs(g - gate[t]));
+                }
+            }
+            double us = bench_us(stream, [&]() {
+                qwen4::launch_moe_router_fused(d_wr.as<float>(), d_x.as<float>(), d_logits.as<float>(), d_ids1.as<int32_t>(), d_ews1.as<float>(),
+                                               d_wg.as<float>(), d_gate.as<float>(), K, E, T, stream);
+            });
+            const bool ok = bad_ids == 0 && max_ew < 1e-6f && max_g < 1e-3f;
+            if (!ok) all_ok = false;
+            std::printf("Router 1-launch vs 2-kernel T=%-3d   | id mismatches=%d max_ew_diff=%.2e gate_err=%.2e | %7.2f us | %s\n",
+                        T, bad_ids, max_ew, max_g, us, ok ? "PASS" : "FAIL");
+        }
+    }
+
+    // Fused HC post-combine + RMSNorm vs launch_hc_post_combine + launch_rmsnorm_q8_1, T = 1, 4, 64
+    {
+        const int H = 2048, C = 4, LR = 256, LS = LR + C;
+        for (int T : {1, 4, 64}) {
+            auto h_res = make_x(C * H, T), h_y = make_x(H, T), h_inj = make_x(LS, T), h_w = make_x(C * H, 1);
+            for (auto & f : h_w) f = 1.0f + 0.2f * f;
+            qwen4::DeviceBuffer d_res0(h_res.size() * 4), d_res1(h_res.size() * 4), d_y(h_y.size() * 4), d_inj(h_inj.size() * 4), d_w(h_w.size() * 4);
+            qwen4::DeviceBuffer d_xn0((size_t)T * C * H * 4), d_xn1((size_t)T * C * H * 4);
+            qwen4::DeviceBuffer d_q0((size_t)T * C * H / 32 * sizeof(qwen4::BlockQ8_1)), d_q1((size_t)T * C * H / 32 * sizeof(qwen4::BlockQ8_1));
+            HIP_CHECK(hipMemcpy(d_res0.ptr, h_res.data(), d_res0.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_res1.ptr, h_res.data(), d_res1.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_y.ptr, h_y.data(), d_y.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_inj.ptr, h_inj.data(), d_inj.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_w.ptr, h_w.data(), d_w.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_hc_post_combine(d_res0.as<float>(), d_y.as<float>(), d_inj.as<float>(), LS, LR, H, C, T, stream);
+            qwen4::launch_rmsnorm_q8_1(d_res0.as<float>(), d_w.as<float>(), d_xn0.as<float>(), d_q0.as<qwen4::BlockQ8_1>(), H, C, T, 1e-6f, H, stream);
+            qwen4::launch_hc_post_combine_rmsnorm_q8(d_res1.as<float>(), d_y.as<float>(), d_inj.as<float>(), LS, LR,
+                                                     d_w.as<float>(), d_xn1.as<float>(), d_q1.as<qwen4::BlockQ8_1>(), H, C, T, 1e-6f, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> r0(h_res.size()), r1(h_res.size()), x0((size_t)T * C * H), x1((size_t)T * C * H);
+            std::vector<qwen4::BlockQ8_1> q0((size_t)T * C * H / 32), q1((size_t)T * C * H / 32);
+            HIP_CHECK(hipMemcpy(r0.data(), d_res0.ptr, d_res0.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(r1.data(), d_res1.ptr, d_res1.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(x0.data(), d_xn0.ptr, d_xn0.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(x1.data(), d_xn1.ptr, d_xn1.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(q0.data(), d_q0.ptr, d_q0.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(q1.data(), d_q1.ptr, d_q1.bytes, hipMemcpyDeviceToHost));
+            float max_r = 0, max_x = 0; int q_diff = 0;
+            for (size_t i = 0; i < r0.size(); ++i) max_r = std::max(max_r, std::fabs(r0[i] - r1[i]));
+            for (size_t i = 0; i < x0.size(); ++i) max_x = std::max(max_x, std::fabs(x0[i] - x1[i]));
+            for (size_t b = 0; b < q0.size(); ++b)
+                for (int l = 0; l < 32; ++l) q_diff += std::abs((int)q0[b].qs[l] - (int)q1[b].qs[l]) > 1;
+            double us = bench_us(stream, [&]() {
+                qwen4::launch_hc_post_combine_rmsnorm_q8(d_res1.as<float>(), d_y.as<float>(), d_inj.as<float>(), LS, LR,
+                                                         d_w.as<float>(), d_xn1.as<float>(), d_q1.as<qwen4::BlockQ8_1>(), H, C, T, 1e-6f, stream);
+            });
+            const bool ok = max_r == 0.0f && max_x < 1e-4f && q_diff == 0;
+            if (!ok) all_ok = false;
+            std::printf("HC post-combine+norm fused T=%-3d   | res_diff=%.2e xn_diff=%.2e q8 off>1=%d | %7.2f us | %s\n",
+                        T, max_r, max_x, q_diff, us, ok ? "PASS" : "FAIL");
+        }
     }
 
     HIP_CHECK(hipStreamDestroy(stream));

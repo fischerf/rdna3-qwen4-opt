@@ -268,11 +268,18 @@ private:
         const float * d_res_hc,
         const DeviceBuffer & w_norm, const DeviceBuffer & w_down, GgmlType down_type,
         const DeviceBuffer & w_up, GgmlType up_type,
-        bool has_inject, int T);
+        bool has_inject, int T, bool norm_done = false);
+    // attn_norm_done: the previous layer already produced this layer's attention pre-mix norm (fused post-combine).
+    // next_attn_norm: fuse this layer's final post-combine with the next layer's attention pre-mix norm.
     void run_layer(int il, int pos0, int T, bool is_mtp_layer = false,
-                   const int32_t * d_pos0 = nullptr, bool save_snaps = false);
+                   const int32_t * d_pos0 = nullptr, bool save_snaps = false,
+                   bool attn_norm_done = false, const DeviceBuffer * next_attn_norm = nullptr);
     void run_layer_pre_router(int il, int pos0, int T, const int32_t * d_pos0, bool save_snaps,
-                              bool copy_router_d2h = true);
+                              bool copy_router_d2h = true, bool attn_norm_done = false);
+    // Resident-layer loop helper: next layer's attention norm if the fused post-combine can produce it.
+    const DeviceBuffer * fused_next_attn_norm(int il, int n_res) const {
+        return (fuse_ && il + 1 < n_res && !layers_[il + 1].is_ple) ? &layers_[il + 1].hc_attn_norm : nullptr;
+    }
     void run_layer_shexp(int il, int T);
     void run_layer_post_moe(int il, int T);
     void run_cached_moe_dma(int il, int T);
@@ -419,6 +426,17 @@ private:
     DeviceBuffer d_router_logits_; // [kPrefillT, 256] F32
     DeviceBuffer d_router_ids_;    // [kPrefillT, 8] int32_t
     DeviceBuffer d_router_ews_;    // [kPrefillT, 8] F32
+    DeviceBuffer d_shexp_gate_;    // [kPrefillT] F32 shared-expert gate logit (fused router)
+
+    // Kernel fusions (QWEN4_FUSE=0 disables): post-combine + next norm, router logits + top-8 (+ shexp gate logit),
+    // shexp gate applied inside the MoE down kernel.
+    bool fuse_ = true;          // post-combine + norm   (QWEN4_FUSE bit 1)
+    bool fuse_router_ = true;   // router logits + top-8 (QWEN4_FUSE bit 2)
+    bool fuse_gate_ = true;     // shexp gate in MoE down (QWEN4_FUSE bit 4, needs bit 2)
+    bool moe_dedup_ = false;    // QWEN4_MOE_DEDUP=1: expert-dedup gate/up kernel for T=2..4 (old default)
+    bool shexp_gate_fused(const LayerWeights & L, int T) const {
+        return fuse_router_ && fuse_gate_ && L.moe_resident && L.moe_gate_type == GgmlType::IQ4_XS && T <= 4;
+    }
     DeviceBuffer d_shexp_mid_f32_; // [kMaxT, 512] F32
     DeviceBuffer d_shexp_mid_q8_;  // [kPrefillT, 16] BlockQ8_1
     DeviceBuffer d_shexp_out_;     // [kPrefillT, 2048] F32

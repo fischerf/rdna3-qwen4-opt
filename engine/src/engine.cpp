@@ -534,6 +534,16 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     d_router_logits_.alloc(kPrefillT * 256 * sizeof(float));
     d_router_ids_.alloc(kPrefillT * 8 * sizeof(int32_t));
     d_router_ews_.alloc(kPrefillT * 8 * sizeof(float));
+    d_shexp_gate_.alloc(kPrefillT * sizeof(float));
+    {
+        const char * fz = std::getenv("QWEN4_FUSE");
+        const int mask = fz ? std::atoi(fz) : 7;
+        fuse_        = (mask & 1) != 0;
+        fuse_router_ = (mask & 2) != 0;
+        fuse_gate_   = (mask & 4) != 0;
+        const char * dd = std::getenv("QWEN4_MOE_DEDUP");
+        moe_dedup_ = dd && dd[0] == '1';
+    }
     d_shexp_mid_f32_.alloc(kMaxT * 512 * sizeof(float));
     d_shexp_mid_q8_.alloc(kPrefillT * (512 / 32) * sizeof(BlockQ8_1));
     d_shexp_out_.alloc(kPrefillT * 2048 * sizeof(float));
@@ -869,7 +879,7 @@ void Qwen4Engine::run_hc_mix(
     const float * d_res_hc,
     const DeviceBuffer & w_norm, const DeviceBuffer & w_down, GgmlType down_type,
     const DeviceBuffer & w_up, GgmlType up_type,
-    bool has_inject, int T)
+    bool has_inject, int T, bool norm_done)
 {
     const auto & cfg = gguf_.config();
     const int H  = (int)cfg.n_embd;      // 2048
@@ -879,10 +889,13 @@ void Qwen4Engine::run_hc_mix(
     const int M_down = has_inject ? (LR + C) : LR;
 
     // 1. Grouped RMSNorm over 4 streams -> xn_f32 [T, 8192] & xn_q8 [T, 256]
-    launch_rmsnorm_q8_1(d_res_hc, w_norm.as<float>(),
-                        d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
-                        H, C, T, cfg.rms_norm_eps, H, stream_);
-    kp_mark("hcmix.norm");
+    //    (norm_done: already produced by launch_hc_post_combine_rmsnorm_q8)
+    if (!norm_done) {
+        launch_rmsnorm_q8_1(d_res_hc, w_norm.as<float>(),
+                            d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
+                            H, C, T, cfg.rms_norm_eps, H, stream_);
+        kp_mark("hcmix.norm");
+    }
 
     // 2. lo_inject = (W_down @ xn_q8) * (1 / 4)
     launch_gemv_auto(down_type, w_down.ptr, d_hc_xn_q8_.as<BlockQ8_1>(),
@@ -1008,7 +1021,7 @@ void Qwen4Engine::run_cached_moe(int il, int T, bool router_already_copied) {
 }
 
 void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * d_pos0, bool save_snaps,
-                                       bool copy_router_d2h) {
+                                       bool copy_router_d2h, bool attn_norm_done) {
     const auto & cfg = gguf_.config();
     const auto & L   = layers_[il];
     const int H = (int)cfg.n_embd;      // 2048
@@ -1031,9 +1044,10 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
     }
 
     // 1. Attention HC Pre-Mix
+    if (attn_norm_done && L.is_ple) throw std::runtime_error("run_layer_pre_router: PLE layer can't take a pre-computed norm");
     run_hc_mix(d_res_hc_.as<float>(),
                L.hc_attn_norm, L.hc_attn_down_inject, L.hc_down_type,
-               L.hc_attn_up, L.hc_up_type, true, T);
+               L.hc_attn_up, L.hc_up_type, true, T, attn_norm_done);
 
     // 2. Token Mixer: GDN (30 layers) or QSA + Lightning Indexer (10 trunk + blk.40)
     if (L.is_recurrent) {
@@ -1114,20 +1128,37 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
         kp_mark("qsa.out_gemv");
     }
 
-    // 3. Attention HC Post-Combine
-    launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                           d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
-    kp_mark("hc.post_combine");
+    // 3. Attention HC Post-Combine (fused with the FFN pre-mix norm)
+    if (fuse_) {
+        launch_hc_post_combine_rmsnorm_q8(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                                          d_hc_lo_inj_.as<float>(), LR + C, LR,
+                                          L.hc_ffn_norm.as<float>(), d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
+                                          H, C, T, cfg.rms_norm_eps, stream_);
+        kp_mark("hc.post_combine_norm");
+    } else {
+        launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                               d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
+        kp_mark("hc.post_combine");
+    }
 
     // 4. FFN HC Pre-Mix
     run_hc_mix(d_res_hc_.as<float>(),
                L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_down_type,
-               L.hc_ffn_up, L.hc_up_type, true, T);
+               L.hc_ffn_up, L.hc_up_type, true, T, /*norm_done=*/fuse_);
 
     // 5. Launch MoE Router FIRST so non-resident layers overlap router D2H + LRU + PCIe DMA with Shared Expert!
-    launch_moe_router_topk8(L.ffn_gate_inp.as<float>(), d_cur_f32_.as<float>(),
-                            d_router_logits_.as<float>(), d_router_ids_.as<int32_t>(),
-                            d_router_ews_.as<float>(), H, (int)cfg.n_expert, T, stream_);
+    if (fuse_router_ && T <= 4) { // prefill (T > 4): the 2-kernel router is faster
+        const bool gate_fused = shexp_gate_fused(L, T);
+        launch_moe_router_fused(L.ffn_gate_inp.as<float>(), d_cur_f32_.as<float>(),
+                                d_router_logits_.as<float>(), d_router_ids_.as<int32_t>(), d_router_ews_.as<float>(),
+                                gate_fused ? L.ffn_gate_inp_shexp.as<float>() : nullptr,
+                                gate_fused ? d_shexp_gate_.as<float>() : nullptr,
+                                H, (int)cfg.n_expert, T, stream_);
+    } else {
+        launch_moe_router_topk8(L.ffn_gate_inp.as<float>(), d_cur_f32_.as<float>(),
+                                d_router_logits_.as<float>(), d_router_ids_.as<int32_t>(),
+                                d_router_ews_.as<float>(), H, (int)cfg.n_expert, T, stream_);
+    }
     kp_mark("moe.router");
     if (!L.moe_resident && copy_router_d2h) {
         HIP_CHECK(hipMemcpyAsync(h_router_ids_pin_.ptr, d_router_ids_.ptr,
@@ -1155,9 +1186,11 @@ void Qwen4Engine::run_layer_shexp(int il, int T) {
     launch_gemv_auto(L.shexp_type, L.ffn_down_shexp.ptr, d_shexp_mid_q8_.as<BlockQ8_1>(),
                      d_shexp_out_.as<float>(), H, 512, T, 1.0f, stream_);
     kp_mark("shexp.down_gemv");
-    launch_shexp_gate_scale(L.ffn_gate_inp_shexp.as<float>(), d_cur_f32_.as<float>(),
-                            d_shexp_out_.as<float>(), H, T, stream_);
-    kp_mark("shexp.gate_scale");
+    if (!shexp_gate_fused(L, T)) { // fused: the MoE down kernel applies sigmoid(gate logit from the router)
+        launch_shexp_gate_scale(L.ffn_gate_inp_shexp.as<float>(), d_cur_f32_.as<float>(),
+                                d_shexp_out_.as<float>(), H, T, stream_);
+        kp_mark("shexp.gate_scale");
+    }
 }
 
 void Qwen4Engine::run_layer_post_moe(int il, int T) {
@@ -1180,14 +1213,15 @@ void Qwen4Engine::run_layer_post_moe(int il, int T) {
 }
 
 void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
-                            const int32_t * d_pos0, bool save_snaps) {
+                            const int32_t * d_pos0, bool save_snaps,
+                            bool attn_norm_done, const DeviceBuffer * next_attn_norm) {
     const auto & cfg = gguf_.config();
     const auto & L   = layers_[il];
     const int H  = (int)cfg.n_embd;
     const int C  = (int)cfg.hc_count;
     const int LR = (int)cfg.hc_lowrank;
 
-    run_layer_pre_router(il, pos0, T, d_pos0, save_snaps);
+    run_layer_pre_router(il, pos0, T, d_pos0, save_snaps, true, attn_norm_done);
     if (!L.moe_resident) {
         HIP_CHECK(hipEventRecord(ev_router_, stream_));
     }
@@ -1205,24 +1239,26 @@ void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
                     512, H, (int)cfg.n_expert, (int)cfg.n_expert_used, T, stream_);
                 kp_mark("moe.prefill_grouped");
             } else {
-                if (T > 1) {
+                if (T > 1 && moe_dedup_) {
                     launch_moe_iq4_xs_swiglu_q8_dedup(
                         L.ffn_gate_exps_gpu.as<BlockIQ4_XS>(), L.ffn_up_exps_gpu.as<BlockIQ4_XS>(),
                         d_cur_q8_.as<BlockQ8_1>(), d_router_ids_.as<int32_t>(),
                         d_moe_act_q8_.as<BlockQ8_1>(), 512, H, (int)cfg.n_expert_used, T, stream_);
                     kp_mark("moe.gate_up");
                 } else {
+                    // T=1..4: per-(token, expert) kernel (register-LUT v2 is faster than the dedup kernel)
                     launch_moe_iq4_xs_swiglu_q8(
                         L.ffn_gate_exps_gpu.as<BlockIQ4_XS>(), L.ffn_up_exps_gpu.as<BlockIQ4_XS>(),
                         d_cur_q8_.as<BlockQ8_1>(), d_router_ids_.as<int32_t>(),
-                        d_moe_act_q8_.as<BlockQ8_1>(), 512, H, (int)cfg.n_expert_used, 1, stream_);
+                        d_moe_act_q8_.as<BlockQ8_1>(), 512, H, (int)cfg.n_expert_used, T, stream_);
                     kp_mark("moe.gate_up");
                 }
                 launch_moe_q4_k_down_reduce(
                     L.ffn_down_exps_gpu.as<BlockQ4_K>(), d_moe_act_q8_.as<BlockQ8_1>(),
                     d_router_ids_.as<int32_t>(), d_router_ews_.as<float>(),
                     d_shexp_out_.as<float>(), d_branch_out_.as<float>(),
-                    H, 512, (int)cfg.n_expert_used, T, stream_);
+                    H, 512, (int)cfg.n_expert_used, T, stream_,
+                    shexp_gate_fused(L, T) ? d_shexp_gate_.as<float>() : nullptr);
                 kp_mark("moe.down");
             }
         } else {
@@ -1238,10 +1274,19 @@ void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
                 H, 512, (int)cfg.n_expert_used, T, stream_);
             kp_mark("moe.down");
         }
-        launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                               d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
-        kp_mark("hc.post_combine");
+        if (next_attn_norm) {
+            launch_hc_post_combine_rmsnorm_q8(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                                              d_hc_lo_inj_.as<float>(), LR + C, LR,
+                                              next_attn_norm->as<float>(), d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
+                                              H, C, T, cfg.rms_norm_eps, stream_);
+            kp_mark("hc.post_combine_norm");
+        } else {
+            launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                                   d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
+            kp_mark("hc.post_combine");
+        }
     } else {
+        if (next_attn_norm) throw std::runtime_error("run_layer: fused next norm needs a resident MoE layer");
         run_cached_moe_dma(il, T);
         run_layer_post_moe(il, T);
     }
@@ -1313,7 +1358,8 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
             HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
             launch_hc_init(d_emb_.as<float>(), d_res_hc_.as<float>(), H, C, T, stream_);
             for (int il = 0; il < n_res; ++il) {
-                run_layer(il, 0, T, false, d_pos0_.as<int32_t>(), save_snaps);
+                run_layer(il, 0, T, false, d_pos0_.as<int32_t>(), save_snaps,
+                          il > 0 && fused_next_attn_norm(il - 1, n_res) != nullptr, fused_next_attn_norm(il, n_res));
             }
             HIP_CHECK(hipStreamEndCapture(stream_, &g));
             HIP_CHECK(hipGraphInstantiate(&resident_graphs_[T], g, nullptr, nullptr, 0));
@@ -1325,7 +1371,8 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
         launch_hc_init(d_emb_.as<float>(), d_res_hc_.as<float>(), H, C, T, stream_);
         kp_mark("hc.init");
         for (int il = 0; il < n_res; ++il) {
-            run_layer(il, pos0, T, false, nullptr, save_snaps);
+            run_layer(il, pos0, T, false, nullptr, save_snaps,
+                      il > 0 && fused_next_attn_norm(il - 1, n_res) != nullptr, fused_next_attn_norm(il, n_res));
         }
     }
     if (profile_enabled_) {

@@ -41,6 +41,13 @@ void launch_hc_post_combine(
     float * res_hc, const float * block_out, const float * lo_inject,
     int lo_stride, int inject_off, int H, int C, int T, hipStream_t stream);
 
+// Fused HC post-combine + grouped RMSNorm of the result (the next HC pre-mix's norm), H == 2048:
+//   res_hc[t, c, :] += block_out[t, :] * 2 * sigmoid(lo_inject[t, inject_off + c]);
+//   xn[t, c, :] = rmsnorm(res_hc[t, c, :]) * w_norm[c, :]  -> xn_f32 and xn_q8
+void launch_hc_post_combine_rmsnorm_q8(
+    float * res_hc, const float * block_out, const float * lo_inject, int lo_stride, int inject_off,
+    const float * w_norm, float * xn_f32, BlockQ8_1 * xn_q8, int H, int C, int T, float eps, hipStream_t stream);
+
 // Shared-expert sigmoid gate: shexp_out[t, :] *= sigmoid(dot(w_gate_inp, x[t]))
 void launch_shexp_gate_scale(
     const float * w_gate_inp, const float * x, float * shexp_out,
@@ -60,6 +67,15 @@ void launch_mtp_eh_concat_q8(
 void launch_moe_router_topk8(
     const float * w_router, const float * x,
     float * logits_scratch, int32_t * out_ids, float * out_weights,
+    int K, int n_expert, int T, hipStream_t stream);
+
+// Router logits + softmax/top-8 in ONE launch (the last block of each token does the top-8; self-resetting
+// tickets, T <= 1024). If w_shexp_gate != nullptr, one extra block writes the shared-expert gate logit
+// dot(w_shexp_gate, x[t]) to shexp_gate_logit[t] (consumed by launch_moe_q4_k_down_reduce).
+void launch_moe_router_fused(
+    const float * w_router, const float * x,
+    float * logits_scratch, int32_t * out_ids, float * out_weights,
+    const float * w_shexp_gate, float * shexp_gate_logit,
     int K, int n_expert, int T, hipStream_t stream);
 
 // ============================================================================
@@ -128,7 +144,8 @@ void launch_moe_q4_k_down_reduce(
     const BlockQ4_K * W_down, const BlockQ8_1 * act_q8,
     const int32_t * expert_ids, const float * expert_weights,
     const float * shared_out, float * out,
-    int M, int K, int n_used, int T, hipStream_t stream);
+    int M, int K, int n_used, int T, hipStream_t stream,
+    const float * shared_gate_logit = nullptr); // if set: shared_out[t] *= sigmoid(shared_gate_logit[t])
 
 void launch_moe_q5_k_down_reduce(
     const BlockQ5_K * W_down, const BlockQ8_1 * act_q8,
@@ -237,6 +254,8 @@ void init_attn_gdn_scratch();
 
 // Allocate the multi-block argmax scratch (call once before any hipGraph capture).
 void init_argmax_scratch();
+// Scratch for ticket-based kernels in kernels_quant.hip (called by init_argmax_scratch).
+void init_quant_scratch();
 
 // Argmax of T consecutive rows of length V (row stride V) -> out_ids[0..T) in ONE launch (T <= 8).
 void launch_argmax_rows_f32(const float * logits, int V, int T, int32_t * out_ids, hipStream_t stream);

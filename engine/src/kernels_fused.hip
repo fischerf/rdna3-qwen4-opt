@@ -168,17 +168,13 @@ void kernel_router_logits(
 }
 
 // Warp-parallel Softmax + Top-8 over 256 experts (1 Wave32 = 8 experts/lane -> ~3 us instead of 28 us!)
-__global__ __launch_bounds__(32)
-void kernel_router_softmax_topk8(
-    const float * __restrict__ logits_in,
-    int32_t * __restrict__ out_ids,
-    float * __restrict__ out_weights,
-    int n_expert)
+// `lt` is read through a volatile pointer: the fused router calls this from the last block after other blocks
+// wrote the logits (device-scope visibility via __threadfence + ticket).
+__device__ __forceinline__ void router_softmax_topk8_wave(
+    const float * lt_in, int32_t * __restrict__ out_ids, float * __restrict__ out_weights,
+    int tok, int n_expert, int lane)
 {
-    const int tok  = blockIdx.x;
-    const int lane = threadIdx.x; // 0..31
-    const float * lt = logits_in + (size_t)tok * n_expert;
-
+    const volatile float * lt = lt_in;
     // Each lane holds 8 contiguous experts (32 * 8 = 256) in registers!
     float v[8];
     float lmax = -1e30f;
@@ -242,6 +238,97 @@ void kernel_router_softmax_topk8(
         const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.125f;
         out_ids[tok * 8 + lane]     = top_id[lane];
         out_weights[tok * 8 + lane] = top_w[lane] * inv_w;
+    }
+}
+
+__global__ __launch_bounds__(32)
+void kernel_router_softmax_topk8(
+    const float * __restrict__ logits_in,
+    int32_t * __restrict__ out_ids,
+    float * __restrict__ out_weights,
+    int n_expert)
+{
+    const int tok = blockIdx.x;
+    router_softmax_topk8_wave(logits_in + (size_t)tok * n_expert, out_ids, out_weights, tok, n_expert, threadIdx.x);
+}
+
+// Router logits + shared-expert gate logit + softmax/top-8 in one launch.
+//   blocks 0..n_logit_blocks-1: 2 experts per WG, 4 waves per expert (each a quarter of K, unrolled), LDS reduce
+//   block n_logit_blocks (only if w_shexp_gate): 8 waves split K for dot(w_shexp_gate, x[t])
+//   the last block to finish (per token) runs the top-8 with wave 0 and resets the ticket.
+template <int K>
+__global__ __launch_bounds__(256)
+void kernel_router_fused(
+    const float * __restrict__ W_router,
+    const float * __restrict__ x,
+    float * __restrict__ logits,
+    int n_expert, int n_logit_blocks,
+    const float * __restrict__ w_shexp_gate,
+    float * __restrict__ shexp_gate_logit,
+    int32_t * __restrict__ out_ids,
+    float * __restrict__ out_weights,
+    uint32_t * __restrict__ tickets)
+{
+    constexpr int K4 = K / 4;
+    __shared__ float s_part[8];
+    __shared__ bool  s_last;
+    const int tok     = blockIdx.y;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + (size_t)tok * K);
+
+    const bool is_gate = (int)blockIdx.x >= n_logit_blocks;
+    // logit blocks: wave -> (expert e = 2*blockIdx.x + (wave_id >> 2), quarter = wave_id & 3)
+    // gate block:   wave -> eighth of K
+    const int parts = is_gate ? 8 : 4;
+    const int part  = is_gate ? wave_id : (wave_id & 3);
+    const int e     = 2 * blockIdx.x + (wave_id >> 2);
+    const float4 * w4 = is_gate ? reinterpret_cast<const float4 *>(w_shexp_gate)
+                                : reinterpret_cast<const float4 *>(W_router + (size_t)min(e, n_expert - 1) * K);
+    float a = 0.0f;
+    if (is_gate) {
+        #pragma unroll
+        for (int i = 0; i < K4 / (8 * 32); ++i) {
+            const int idx = part * (K4 / 8) + i * 32 + lane;
+            const float4 xv = x4[idx], v = w4[idx];
+            a += v.x * xv.x + v.y * xv.y + v.z * xv.z + v.w * xv.w;
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < K4 / (4 * 32); ++i) {
+            const int idx = part * (K4 / 4) + i * 32 + lane;
+            const float4 xv = x4[idx], v = w4[idx];
+            a += v.x * xv.x + v.y * xv.y + v.z * xv.z + v.w * xv.w;
+        }
+    }
+    (void)parts;
+    a = warp_sum32(a);
+    if (lane == 0) s_part[wave_id] = a;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (is_gate) {
+            float g = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) g += s_part[w];
+            shexp_gate_logit[tok] = g;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int ej = 2 * blockIdx.x + j;
+                if (ej < n_expert)
+                    logits[(size_t)tok * n_expert + ej] = s_part[4 * j] + s_part[4 * j + 1] + s_part[4 * j + 2] + s_part[4 * j + 3];
+            }
+        }
+        __threadfence();
+        const uint32_t t = atomicAdd(&tickets[tok], 1u);
+        s_last = (t == gridDim.x - 1);
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    if (wave_id == 0) {
+        router_softmax_topk8_wave(logits + (size_t)tok * n_expert, out_ids, out_weights, tok, n_expert, lane);
+        if (lane == 0) tickets[tok] = 0u;
     }
 }
 
@@ -313,6 +400,75 @@ void kernel_hc_post_combine(
         if (c < C) {
             const float w = 2.0f / (1.0f + __expf(-inj[c]));
             hs[(size_t)c * H + idx] += yb * w;
+        }
+    }
+}
+
+// Fused HC post-combine + grouped RMSNorm (+ Q8_1) of the updated residual stream. One block per (token, stream);
+// D == 2048 -> 8 values per thread kept in registers (same 32-element block mapping as kernel_rmsnorm_q8_1).
+__global__ __launch_bounds__(256)
+void kernel_hc_post_combine_rmsnorm_q8(
+    float * __restrict__ res_hc,
+    const float * __restrict__ block_out,
+    const float * __restrict__ lo_inject,
+    int lo_stride, int inject_off,
+    const float * __restrict__ w,
+    float * __restrict__ out_f32,
+    BlockQ8_1 * __restrict__ out_q8,
+    int D, int n_groups, float eps, int w_group_stride)
+{
+    constexpr int kPer = 8; // D / 256
+    __shared__ float s_wave_ss[8];
+    const int g   = blockIdx.x % n_groups;
+    const int tok = blockIdx.x / n_groups;
+    const int row_idx = tok * n_groups + g;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+
+    float * xr = res_hc + (size_t)row_idx * D;
+    const float * yb = block_out + (size_t)tok * D;
+    const float * wr = w + (size_t)g * w_group_stride;
+    const float wi = 2.0f / (1.0f + __expf(-lo_inject[(size_t)tok * lo_stride + inject_off + g]));
+
+    float v[kPer];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+        const int idx = (wave_id + 8 * k) * 32 + lane;
+        const float val = xr[idx] + yb[idx] * wi;
+        xr[idx] = val;
+        v[k] = val;
+        ss += val * val;
+    }
+    ss = warp_sum32(ss);
+    if (lane == 0) s_wave_ss[wave_id] = ss;
+    __syncthreads();
+    if (wave_id == 0) {
+        float tot = (lane < 8) ? s_wave_ss[lane] : 0.0f;
+        tot = warp_sum32(tot);
+        if (lane == 0) s_wave_ss[0] = rsqrtf(tot / (float)D + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_wave_ss[0];
+
+    const int nb = D >> 5;
+    float * of = out_f32 + (size_t)row_idx * D;
+    BlockQ8_1 * oq = out_q8 + (size_t)row_idx * nb;
+    #pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+        const int b = wave_id + 8 * k;
+        const int idx = b * 32 + lane;
+        const float y = v[k] * inv_rms * wr[idx];
+        of[idx] = y;
+        const float amax = warp_max32(fabsf(y));
+        const float d = amax / 127.0f;
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = max(-127, min(127, __float2int_rn(y * inv_d)));
+        oq[b].qs[lane] = (int8_t)q;
+        const float q_sum = warp_sum32((float)q);
+        if (lane == 0) {
+            oq[b].d = f32_to_fp16(d);
+            oq[b].s = f32_to_fp16(d * q_sum);
         }
     }
 }
@@ -529,6 +685,9 @@ struct ArgmaxScratch {
 };
 ArgmaxScratch g_argmax;
 
+constexpr int kRouterMaxT = 1024;
+uint32_t * g_router_tickets = nullptr; // [kRouterMaxT], self-resetting
+
 __device__ __forceinline__ bool argmax_better(float v, int32_t i, float bv, int32_t bi) {
     return v > bv || (v == bv && i < bi);
 }
@@ -618,6 +777,34 @@ void kernel_copy_from_host(HostCopyArgs a) {
 
 void init_argmax_scratch() {
     g_argmax.ensure();
+    init_quant_scratch();
+    if (!g_router_tickets) {
+        HIP_CHECK(hipMalloc(&g_router_tickets, kRouterMaxT * sizeof(uint32_t)));
+        HIP_CHECK(hipMemset(g_router_tickets, 0, kRouterMaxT * sizeof(uint32_t)));
+    }
+}
+
+void launch_moe_router_fused(
+    const float * w_router, const float * x,
+    float * logits_scratch, int32_t * out_ids, float * out_weights,
+    const float * w_shexp_gate, float * shexp_gate_logit,
+    int K, int n_expert, int T, hipStream_t stream) {
+    if (!g_router_tickets) throw std::runtime_error("launch_moe_router_fused: call init_argmax_scratch() first");
+    if (T > kRouterMaxT || K != 2048) throw std::runtime_error("launch_moe_router_fused: unsupported shape");
+    const int n_logit_blocks = (n_expert + 1) / 2;
+    dim3 grid(n_logit_blocks + (w_shexp_gate ? 1 : 0), T), block(256);
+    hipLaunchKernelGGL(kernel_router_fused<2048>, grid, block, 0, stream,
+                       w_router, x, logits_scratch, n_expert, n_logit_blocks,
+                       w_shexp_gate, shexp_gate_logit, out_ids, out_weights, g_router_tickets);
+}
+
+void launch_hc_post_combine_rmsnorm_q8(
+    float * res_hc, const float * block_out, const float * lo_inject, int lo_stride, int inject_off,
+    const float * w_norm, float * xn_f32, BlockQ8_1 * xn_q8, int H, int C, int T, float eps, hipStream_t stream) {
+    if (H != 2048) throw std::runtime_error("launch_hc_post_combine_rmsnorm_q8: H must be 2048");
+    dim3 grid(C * T), block(256);
+    hipLaunchKernelGGL(kernel_hc_post_combine_rmsnorm_q8, grid, block, 0, stream,
+                       res_hc, block_out, lo_inject, lo_stride, inject_off, w_norm, xn_f32, xn_q8, H, C, eps, H);
 }
 
 void launch_copy_from_host(const void * const * src_dev, void * const * dst, const size_t * bytes, int n_seg,
