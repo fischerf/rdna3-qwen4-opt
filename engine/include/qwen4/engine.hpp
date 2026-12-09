@@ -93,7 +93,11 @@ public:
     // If compute_logits is true, computes full 248,320 logits into d_logits_.
     // If logits_last_only is true (or T > kMaxT), computes ONLY token (T-1)'s logits into d_logits_[0].
     // Advances pos_ by T and appends tokens to token_history_.
-    void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true, bool logits_last_only = false);
+    // d_tokens (optional, T <= kMaxT, needs the GPU token table and GPU PLE): the same tokens in device memory;
+    // embeddings and PLE rows are then gathered on the GPU and the call does not wait for the GPU. `tokens` may
+    // hold placeholders in that case (they only go to token_history_, which the caller fixes up).
+    void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true, bool logits_last_only = false,
+                       const int32_t * d_tokens = nullptr);
 
     // Prefill an arbitrary-length prompt in fast batched chunks up to kPrefillT=256 (computes logits for final token into row 0).
     void prefill(const std::vector<int32_t> & prompt_tokens);
@@ -289,9 +293,12 @@ private:
     // token >= 0: host token id; token < 0: chained (GPU table only) = previous step's argmax in d_mtp_tok_.
     // sync_result = false: don't wait for / return the argmax (stochastic drafts sample on the host anyway).
     int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
-                               bool compute_logits = true, bool sync_result = true);
+                               bool compute_logits = true, bool sync_result = true, int32_t * d_tok_copy = nullptr);
     // Greedy draft chain of k tokens starting from d_h_mtp_a_ (one host sync for the whole chain with the GPU table).
     void run_mtp_draft_chain_greedy(int32_t first_token, int k, int pos_mtp0, int32_t * out_tokens);
+    // Same chain without any host sync: d_verify_tok_[0] = first_token, d_verify_tok_[1..k] = the drafts.
+    void run_mtp_draft_chain_dev(int32_t first_token, int k, int pos_mtp0);
+    bool gpu_decode_inputs() const { return gpu_ple_ && gpu_tok_embd_ && zero_copy_upload_ && use_hip_graph_ && !kp_.on; }
     void restore_recurrent_snapshot(int snap_idx);
     void invalidate_graphs();
 
@@ -324,6 +331,16 @@ private:
     PinnedBuffer h_mtp_tok_pin_; // [16] H2D ring + [16] draft results
     bool         gpu_tok_embd_ = false;
     uint32_t     mtp_tok_ring_ = 0;
+    // GPU PLE gather (QWEN4_GPU_PLE=0: host gather): the host PLE table pinned in place (hipHostRegister) and read
+    // by the GPU through its device pointer; with the GPU token table the trunk's inputs need no host round trip.
+    bool          gpu_ple_ = false;
+    void        * ple_registered_ = nullptr;
+    PleGatherArgs ple_args_{};
+    DeviceBuffer  d_verify_tok_;  // [kMaxT] int32 trunk input tokens on the device
+    DeviceBuffer  d_ple_hist_;    // [2] int32 tokens at pos0-2, pos0-1 (-1 = none)
+    uint32_t      small_ring_ = 0;
+    bool          check_dev_cycle_ = false;   // QWEN4_CHECK_DEVCYCLE=1: compare the GPU PLE input of every verify
+    uint64_t      dev_check_rows_ = 0, dev_check_bad_ = 0;
 
     std::vector<LayerWeights> layers_; // 40 trunk + 1 optional blk.40 MTP
     MtpExtraWeights           mtp_w_;
@@ -367,6 +384,19 @@ private:
 
     // Zero-copy uploads (QWEN4_ZERO_COPY=0 falls back to hipMemcpyAsync H2D)
     bool zero_copy_upload_ = true;
+    bool spec_argmax_ = true;      // stochastic MTP: argmax drafts + sample-and-compare (QWEN4_SPEC_SAMPLE=draft: old)
+    bool cands_zero_copy_ = true;  // logit candidates -> host by one zero-copy kernel + one sync (QWEN4_CANDS_ZC=0: old)
+    // Decode-loop waits: a kernel writes a sequence number into pinned memory and the host spins on it
+    // QWEN4_SPIN_WAIT=1 (opt-in: measured no faster than hipStreamSynchronize on 2026-12-09, burns a core).
+    bool spin_wait_ = false;
+    // Windows HIP holds launches back until a sync / query: flush (hipStreamQuery) right after the decode loop's
+    // first launches so the GPU starts while the host still submits. QWEN4_EAGER_FLUSH bitmask, default 0:
+    // 1 = after the draft chain, 2 = after the trunk graph launch (2 measured slower: split submissions).
+    int eager_flush_ = 0;
+    void flush_stream(int point) { if (eager_flush_ & point) (void)hipStreamQuery(stream_); }
+    PinnedBuffer h_flag_pin_;      // [16] uint32: spin-wait flag
+    uint32_t flag_seq_ = 0;
+    void wait_stream();
     std::map<const void *, void *> host_dev_ptrs_;
     const void * dev_ptr(const PinnedBuffer & b) {
         auto it = host_dev_ptrs_.find(b.ptr);
@@ -487,6 +517,27 @@ private:
     void kp_mark(const char * tag) { if (kp_.active) kp_mark_impl(tag); }
     void kp_mark_impl(const char * tag);
     void kp_end();
+
+    // Decode-cycle timeline (QWEN4_CYCLE_PROF=1): a GPU wall-clock stamp + the host time at fixed points of every
+    // generate_stream cycle; per request a summary (medians) goes to stderr. Ids: see CycleStamp in engine.cpp.
+    struct CycleProfiler {
+        bool on = false;
+        bool active = false;                 // inside the decode loop of generate_stream
+        static constexpr size_t kSlots = 32768;
+        DeviceBuffer d_ts;
+        PinnedBuffer h_ts;
+        int ts_khz = 100000;
+        std::vector<uint8_t> id;
+        std::vector<double> host_ms;
+        size_t n = 0;
+        // host-side sampling costs: candidate rows read back, overflow rows (full-row fallback), candidates,
+        // ms in the wait for the readback, in copying candidates, in building distributions + sampling
+        uint64_t rows = 0, overflow = 0, cands = 0;
+        double wait_ms = 0.0, raw_ms = 0.0, dist_ms = 0.0;
+    };
+    CycleProfiler cp_;
+    void cp_stamp(int id);
+    void cp_report();
 };
 
 } // namespace qwen4

@@ -10,6 +10,8 @@ namespace qwen4 {
 
 namespace {
 
+__constant__ int8_t kIq4nlValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
 __device__ __forceinline__ uint16_t f32_to_fp16(float f) {
     __half hh = __float2half(f);
     uint16_t u;
@@ -773,7 +775,85 @@ void kernel_copy_from_host(HostCopyArgs a) {
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) dst[i] = src[i];
 }
 
+// Zero-copy download of the logit candidates: row t's count and its first min(count, max_cands) candidates
+// go straight into pinned host memory (device-visible pointers), visible to the host after the next sync.
+// Replaces 1 + T SDMA copies with host round trips by one sync (engine generate_stream).
+__global__ __launch_bounds__(256)
+void kernel_cands_to_host(const LogitCandidate * __restrict__ cands, const uint32_t * __restrict__ cnts,
+                          LogitCandidate * __restrict__ h_cands, uint32_t * __restrict__ h_cnts, int max_cands) {
+    const int t = blockIdx.x;
+    const uint32_t c = cnts[t];
+    const int n = (int)min(c, (uint32_t)max_cands);
+    const uint2 * __restrict__ src = reinterpret_cast<const uint2 *>(cands + (size_t)t * max_cands);
+    uint2 * __restrict__ dst = reinterpret_cast<uint2 *>(h_cands + (size_t)t * max_cands);
+    for (int i = threadIdx.x; i < n; i += 256) dst[i] = src[i];
+    if (threadIdx.x == 0) h_cnts[t] = c;
+}
+
+// PLE n-gram gather on the GPU (= Qwen4Engine::gather_ple_embd_cpu): token i's head h hashes the n-gram of tokens
+// i, i-1, ... (earlier ones from `hist`, cut at EOS / unknown), picks one IQ4_NL row (4 blocks = 72 bytes) of the
+// host-resident table through its device-visible pointer (pinned RAM, zero-copy) and dequantises it.
+// Grid (n_heads, T), 32 threads.
+__global__ __launch_bounds__(32)
+void kernel_ple_gather(PleGatherArgs a) {
+    const int h = blockIdx.x;
+    const int i = blockIdx.y;
+    const int lane = threadIdx.x;
+    __shared__ uint32_t row_words[18];
+    __shared__ uint64_t s_row;
+    if (lane == 0) {
+        int64_t ctx[4];
+        ctx[0] = a.tokens[i];
+        bool cut = false;
+        for (int s = 1; s < a.n_gram; ++s) {
+            int64_t pred = -1;
+            if (!cut) pred = (i - s >= 0) ? a.tokens[i - s] : a.hist[2 + i - s];   // i - s in {-1, -2}
+            cut = cut || pred < 0 || pred == a.eos;
+            ctx[s] = cut ? a.eos : pred;
+        }
+        const int n = 2 + h / a.per_gram;
+        uint64_t mixed = (uint64_t)ctx[0] * a.mult[0];
+        for (int j = 1; j < n; ++j) mixed ^= (uint64_t)ctx[j] * a.mult[j];
+        s_row = mixed % a.head_vocab[h] + a.head_off[h];
+    }
+    __syncthreads();
+    if (lane < 18) row_words[lane] = reinterpret_cast<const uint32_t *>(a.table + s_row * 72)[lane];
+    __syncthreads();
+    const uint8_t * row = reinterpret_cast<const uint8_t *>(row_words);
+    const int b = lane >> 3;            // block 0..3 of the row
+    const int w = lane & 7;             // this lane: qs[2w], qs[2w+1] -> values 2w, 2w+1, 16+2w, 16+2w+1
+    const uint8_t * blk = row + b * 18;
+    const float d = __half2float(__ushort_as_half((uint16_t)(blk[0] | (blk[1] << 8))));
+    const uint8_t q0 = blk[2 + 2 * w], q1 = blk[3 + 2 * w];
+    float * o = a.out + (size_t)i * a.out_stride + h * 128 + b * 32;
+    o[2 * w]          = d * (float)kIq4nlValues[q0 & 0xF];
+    o[2 * w + 1]      = d * (float)kIq4nlValues[q1 & 0xF];
+    o[16 + 2 * w]     = d * (float)kIq4nlValues[q0 >> 4];
+    o[16 + 2 * w + 1] = d * (float)kIq4nlValues[q1 >> 4];
+}
+
+// Completion flag for a host spin-wait: one thread stores `value` into pinned host memory (device pointer).
+__global__ void kernel_signal_host(volatile uint32_t * flag, uint32_t value) {
+    __threadfence_system();
+    *flag = value;
+    __threadfence_system();
+}
+
 } // namespace
+
+void launch_signal_host(uint32_t * flag_dev, uint32_t value, hipStream_t stream) {
+    hipLaunchKernelGGL(kernel_signal_host, dim3(1), dim3(1), 0, stream, flag_dev, value);
+}
+
+void launch_ple_gather(const PleGatherArgs & a, int n_heads, int T, hipStream_t stream) {
+    hipLaunchKernelGGL(kernel_ple_gather, dim3(n_heads, T), dim3(32), 0, stream, a);
+}
+
+void launch_cands_to_host(const LogitCandidate * cands, const uint32_t * cnts, LogitCandidate * h_cands_dev,
+                          uint32_t * h_cnts_dev, int T, int max_cands, hipStream_t stream) {
+    hipLaunchKernelGGL(kernel_cands_to_host, dim3(T), dim3(256), 0, stream, cands, cnts, h_cands_dev, h_cnts_dev,
+                       max_cands);
+}
 
 void init_argmax_scratch() {
     g_argmax.ensure();

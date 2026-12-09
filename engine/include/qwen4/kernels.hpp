@@ -289,4 +289,29 @@ void launch_logit_candidates_f32(
     int32_t * out_argmax, float * out_max_val,
     LogitCandidate * out_cands, uint32_t * out_counts, hipStream_t stream);
 
+// PLE n-gram gather on the GPU (bit-identical to the host gather): reads IQ4_NL rows (head_dim 128 = 72 bytes)
+// of the pinned host table via its device pointer. hist[0] / hist[1] = tokens at pos0-2 / pos0-1 (-1 = none).
+struct PleGatherArgs {
+    const uint8_t * table;
+    const int32_t * tokens;     // [T] device
+    const int32_t * hist;       // [2] device
+    float * out;                // [T, out_stride]
+    int out_stride;
+    int n_gram;
+    int per_gram;
+    int64_t eos;
+    uint64_t mult[4];
+    uint32_t head_vocab[16];
+    uint32_t head_off[16];
+};
+void launch_ple_gather(const PleGatherArgs & a, int n_heads, int T, hipStream_t stream);
+
+// One thread writes `value` to a pinned host word (device pointer) after all earlier work of the stream.
+void launch_signal_host(uint32_t * flag_dev, uint32_t value, hipStream_t stream);
+
+// Zero-copy download of T rows of candidates (counts + first min(count, max_cands) entries) into pinned host
+// memory given by device-visible pointers; the host reads them after the next stream sync.
+void launch_cands_to_host(const LogitCandidate * cands, const uint32_t * cnts, LogitCandidate * h_cands_dev,
+                          uint32_t * h_cnts_dev, int T, int max_cands, hipStream_t stream);
+
 } // namespace qwen4

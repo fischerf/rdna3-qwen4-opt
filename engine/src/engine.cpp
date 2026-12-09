@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <random>
 #include <string>
 #include <utility>
@@ -190,6 +191,8 @@ Qwen4Engine::~Qwen4Engine() {
         (void)hipStreamDestroy(stream_);
         stream_ = nullptr;
     }
+    // host_embd_ram_ (the registered memory) is freed after this body, so unregister here, after the last sync
+    if (ple_registered_) { (void)hipHostUnregister(ple_registered_); ple_registered_ = nullptr; }
 }
 
 void Qwen4Engine::set_use_hip_graph(bool enable) {
@@ -331,6 +334,7 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     // 1. Host-resident embeddings (0 MiB VRAM!). They are gathered at random rows for every token, so by default they
     //    are read once into RAM (sequential reads) instead of being served by page faults from the model drive.
     if (const char * kp = std::getenv("QWEN4_KPROF"); kp && kp[0] == '1') kp_.on = true;
+    if (const char * cp = std::getenv("QWEN4_CYCLE_PROF"); cp && cp[0] == '1') cp_.on = true;
     const char * embd_mode = std::getenv("QWEN4_HOST_EMBD");
     const bool embd_in_ram = !(embd_mode && std::string(embd_mode) == "mmap");
     size_t embd_ram_bytes = 0;
@@ -382,6 +386,49 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
             if (te_type != GgmlType::Q5_K) throw std::runtime_error("Expected token_embd.weight to be Q5_K");
             d_mtp_tok_.alloc(sizeof(int32_t));
             h_mtp_tok_pin_.alloc(48 * sizeof(int32_t));
+        }
+    }
+    // GPU PLE gather: pin the RAM copy of the PLE table in place and let the GPU read its rows (16 x 72 bytes per
+    // token) over PCIe. Needs the RAM copy (not the mmap) and the GPU token table.
+    {
+        const char * gp = std::getenv("QWEN4_GPU_PLE");
+        const char * cd = std::getenv("QWEN4_CHECK_DEVCYCLE");
+        check_dev_cycle_ = cd && cd[0] == '1';
+        const bool want = gpu_tok_embd_ && embd_in_ram && h_ple_embd_ && ple_info && !(gp && gp[0] == '0');
+        if (want) {
+            const auto & pm = gguf_.ple();
+            const auto rt0 = std::chrono::steady_clock::now();
+            void * hp = const_cast<BlockIQ4_NL *>(h_ple_embd_);
+            hipError_t e = hipHostRegister(hp, ple_info->nbytes, hipHostRegisterMapped);
+            void * dp = nullptr;
+            if (e == hipSuccess) e = hipHostGetDevicePointer(&dp, hp, 0);
+            const bool shape_ok = pm.head_dim == 128 && pm.n_heads <= 16 && pm.ngram_size <= 4 &&
+                                  pm.layer_multipliers.size() >= pm.ngram_size &&
+                                  pm.head_vocab_sizes.size() >= pm.n_heads && pm.head_offsets.size() >= pm.n_heads &&
+                                  pm.n_heads * pm.head_dim == cfg.n_embd;
+            if (e == hipSuccess && dp && shape_ok) {
+                ple_registered_ = hp;
+                gpu_ple_ = true;
+                ple_args_.table      = static_cast<const uint8_t *>(dp);
+                ple_args_.out_stride = (int)cfg.n_embd;
+                ple_args_.n_gram     = (int)pm.ngram_size;
+                ple_args_.per_gram   = (int)pm.heads_per_ngram;
+                ple_args_.eos        = (int64_t)pm.eos_token_id;
+                for (uint32_t j = 0; j < pm.ngram_size; ++j) ple_args_.mult[j] = pm.layer_multipliers[j];
+                for (uint32_t h = 0; h < pm.n_heads; ++h) {
+                    ple_args_.head_vocab[h] = pm.head_vocab_sizes[h];
+                    ple_args_.head_off[h]   = pm.head_offsets[h];
+                }
+                d_verify_tok_.alloc(kMaxT * sizeof(int32_t));
+                d_ple_hist_.alloc(4 * sizeof(int32_t));
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - rt0).count();
+                std::printf("[engine] PLE table pinned for GPU gather (%.2f GiB, %.1f s)\n",
+                            ple_info->nbytes / 1073741824.0, s);
+            } else {
+                if (e == hipSuccess && dp) (void)hipHostUnregister(hp);
+                std::printf("[engine] GPU PLE gather unavailable (%s) -> host gather\n",
+                            e != hipSuccess ? hipGetErrorString(e) : "unexpected PLE shape");
+            }
         }
     }
 
@@ -497,6 +544,19 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     {
         const char * zc = std::getenv("QWEN4_ZERO_COPY");
         zero_copy_upload_ = !(zc && zc[0] == '0');
+        // Stochastic MTP: argmax drafts + "sample the target and compare" (default) or sampled drafts with
+        // rejection sampling (QWEN4_SPEC_SAMPLE=draft, the old path). Candidates go to the host by one
+        // zero-copy kernel + one sync (QWEN4_CANDS_ZC=0: SDMA copies, 1 + T round trips).
+        const char * ss = std::getenv("QWEN4_SPEC_SAMPLE");
+        spec_argmax_ = !(ss && std::strcmp(ss, "draft") == 0);
+        const char * cz = std::getenv("QWEN4_CANDS_ZC");
+        cands_zero_copy_ = !(cz && cz[0] == '0');
+        const char * sw = std::getenv("QWEN4_SPIN_WAIT");
+        spin_wait_ = sw && sw[0] == '1';   // no gain measured (2026-12-09), burns a core: opt-in
+        const char * ef = std::getenv("QWEN4_EAGER_FLUSH");
+        eager_flush_ = ef ? std::atoi(ef) : 0;
+        h_flag_pin_.alloc(16 * sizeof(uint32_t));
+        std::memset(h_flag_pin_.ptr, 0, 16 * sizeof(uint32_t));
     }
 
     d_pool_a_.alloc((size_t)kPrefillT * 12288 * sizeof(float));
@@ -664,6 +724,44 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
         }
         std::printf("[Qwen4Engine] token_embd GPU gather check: max |cpu-gpu| = %.3g (max |x| = %.3g) -> %s\n",
                     max_diff, max_abs, max_diff <= 1e-6 * std::max(1.0, max_abs) ? "OK" : "MISMATCH");
+    }
+    // Self-check of the GPU PLE gather against the host gather (QWEN4_CHECK_PLE=1): random token windows with
+    // history (incl. EOS cuts and an empty history), must be bit-identical.
+    if (const char * ck = std::getenv("QWEN4_CHECK_PLE"); gpu_ple_ && ck && ck[0] == '1') {
+        const int H = (int)cfg.n_embd;
+        const int T = kMaxT;
+        std::mt19937 rng(7);
+        const int32_t eos = (int32_t)gguf_.ple().eos_token_id;
+        std::vector<float> cpu((size_t)T * H), gpu((size_t)T * H);
+        DeviceBuffer d_tok, d_hist, d_out;
+        d_tok.alloc(T * sizeof(int32_t));
+        d_hist.alloc(2 * sizeof(int32_t));
+        d_out.alloc(gpu.size() * sizeof(float));
+        size_t bad = 0, total = 0;
+        const auto saved_hist = token_history_;
+        for (int trial = 0; trial < 64; ++trial) {
+            int32_t toks[kMaxT];
+            for (int t = 0; t < T; ++t) toks[t] = (rng() % 7 == 0) ? eos : (int32_t)(rng() % cfg.n_vocab);
+            token_history_.clear();
+            const int pos0 = trial % 4;   // 0..3 history tokens
+            for (int t = 0; t < pos0; ++t) token_history_.push_back((rng() % 5 == 0) ? eos : (int32_t)(rng() % cfg.n_vocab));
+            int32_t hist[2] = {pos0 >= 2 ? token_history_[pos0 - 2] : -1, pos0 >= 1 ? token_history_[pos0 - 1] : -1};
+            gather_ple_embd_cpu(toks, T, pos0, cpu.data());
+            HIP_CHECK(hipMemcpy(d_tok.ptr, toks, sizeof(toks), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_hist.ptr, hist, sizeof(hist), hipMemcpyHostToDevice));
+            PleGatherArgs a = ple_args_;
+            a.tokens = d_tok.as<int32_t>();
+            a.hist   = d_hist.as<int32_t>();
+            a.out    = d_out.as<float>();
+            launch_ple_gather(a, (int)gguf_.ple().n_heads, T, stream_);
+            HIP_CHECK(hipStreamSynchronize(stream_));
+            HIP_CHECK(hipMemcpy(gpu.data(), d_out.ptr, gpu.size() * sizeof(float), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < cpu.size(); ++i) bad += std::memcmp(&cpu[i], &gpu[i], sizeof(float)) != 0;
+            total += cpu.size();
+        }
+        token_history_ = saved_hist;
+        std::printf("[Qwen4Engine] PLE GPU gather check: %zu of %zu values differ -> %s\n", bad, total,
+                    bad == 0 ? "OK" : "MISMATCH");
     }
 }
 
@@ -843,6 +941,104 @@ void Qwen4Engine::kp_end() {
     auto & st = kp_.steps[kp_.phase];
     st.ms += total;
     st.calls++;
+}
+
+// ============================================================================
+// Decode-cycle timeline (QWEN4_CYCLE_PROF=1)
+// ============================================================================
+namespace {
+enum CycleStamp : int {
+    kCycStart = 0,      // host: cycle begins (before the first draft launch)
+    kCycDraftDone,      // after the draft step(s) were submitted (per draft step)
+    kCycDraftCands,     // after the draft candidate / argmax kernel (per draft step)
+    kCycTrunkGraph,     // forward_trunk: right before the trunk graph launch (inputs uploaded)
+    kCycTrunkDone,      // forward_trunk returned (graph + head submitted)
+    kCycTargetCands,    // after the target candidate / argmax kernel
+    kCycReadback,       // after the zero-copy readback kernels (candidates / argmax + drafts -> pinned host memory)
+    kCycHostDecided,    // host: acceptance done, before the commit copies / snapshot restore
+    kCycCount
+};
+const char * const kCycNames[kCycCount] = {"start", "draft", "draft_cands", "trunk_graph", "trunk_done",
+                                           "target_cands", "readback", "host_decided"};
+} // namespace
+
+void Qwen4Engine::cp_stamp(int id) {
+    if (!cp_.active) return;
+    if (cp_.d_ts.ptr == nullptr) {
+        cp_.d_ts.alloc(CycleProfiler::kSlots * sizeof(uint64_t));
+        cp_.h_ts.alloc(CycleProfiler::kSlots * sizeof(uint64_t));
+        cp_.id.assign(CycleProfiler::kSlots, 0);
+        cp_.host_ms.assign(CycleProfiler::kSlots, 0.0);
+        int khz = 0;
+        HIP_CHECK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, 0));
+        cp_.ts_khz = khz > 0 ? khz : 100000;
+    }
+    if (cp_.n >= CycleProfiler::kSlots) return;
+    launch_timestamp(cp_.d_ts.as<uint64_t>() + cp_.n, stream_);
+    cp_.id[cp_.n] = (uint8_t)id;
+    cp_.host_ms[cp_.n] = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    cp_.n++;
+}
+
+// Per cycle (start .. next start), GPU clock: segment i = stamp(i) - previous stamp; host clock: same for the issue
+// times. Segments named after the stamp that ends them, e.g. "trunk_done" = trunk graph + LM head on the GPU.
+void Qwen4Engine::cp_report() {
+    if (cp_.n < 2) { cp_.n = 0; return; }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    HIP_CHECK(hipMemcpy(cp_.h_ts.ptr, cp_.d_ts.ptr, cp_.n * sizeof(uint64_t), hipMemcpyDeviceToHost));
+    const uint64_t * ts = cp_.h_ts.as<uint64_t>();
+    std::vector<double> gpu[kCycCount], host[kCycCount], gtot, htot;
+    std::vector<double> g_acc(kCycCount, 0.0), h_acc(kCycCount, 0.0);
+    size_t c0 = SIZE_MAX;
+    for (size_t i = 0; i < cp_.n; ++i) {
+        if (cp_.id[i] == kCycStart) {
+            if (c0 != SIZE_MAX) {
+                g_acc[kCycStart] = (double)(ts[i] - ts[i - 1]) / cp_.ts_khz;          // tail: last stamp -> next start
+                h_acc[kCycStart] = cp_.host_ms[i] - cp_.host_ms[i - 1];
+                for (int k = 0; k < kCycCount; ++k) { gpu[k].push_back(g_acc[k]); host[k].push_back(h_acc[k]); }
+                gtot.push_back((double)(ts[i] - ts[c0]) / cp_.ts_khz);
+                htot.push_back(cp_.host_ms[i] - cp_.host_ms[c0]);
+            }
+            c0 = i;
+            std::fill(g_acc.begin(), g_acc.end(), 0.0);
+            std::fill(h_acc.begin(), h_acc.end(), 0.0);
+            continue;
+        }
+        if (c0 == SIZE_MAX) continue;
+        g_acc[cp_.id[i]] += (double)(ts[i] - ts[i - 1]) / cp_.ts_khz;
+        h_acc[cp_.id[i]] += cp_.host_ms[i] - cp_.host_ms[i - 1];
+    }
+    cp_.n = 0;
+    if (gtot.empty()) return;
+    if (cp_.rows) {
+        std::fprintf(stderr, "[cycprof] candidate rows %llu: overflow %llu (%.1f %%), mean %.0f candidates; per cycle: "
+                             "readback wait %.3f ms, copy %.3f ms, dists+sample %.3f ms\n",
+                     (unsigned long long)cp_.rows, (unsigned long long)cp_.overflow,
+                     100.0 * cp_.overflow / cp_.rows, (double)cp_.cands / cp_.rows,
+                     cp_.wait_ms / gtot.size(), cp_.raw_ms / gtot.size(), cp_.dist_ms / gtot.size());
+    }
+    cp_.rows = cp_.overflow = cp_.cands = 0;
+    cp_.wait_ms = cp_.raw_ms = cp_.dist_ms = 0.0;
+    auto med = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    auto mean = [](const std::vector<double> & v) {
+        double s = 0.0;
+        for (double x : v) s += x;
+        return s / (double)v.size();
+    };
+    std::fprintf(stderr, "[cycprof] %zu cycles; ms per cycle (GPU clock / host issue clock), median | mean\n", gtot.size());
+    std::fprintf(stderr, "[cycprof]   %-13s %7.3f | %7.3f   host %7.3f | %7.3f\n", "TOTAL",
+                 med(gtot), mean(gtot), med(htot), mean(htot));
+    for (int k = 1; k < kCycCount; ++k) {
+        std::fprintf(stderr, "[cycprof]   %-13s %7.3f | %7.3f   host %7.3f | %7.3f\n", kCycNames[k],
+                     med(gpu[k]), mean(gpu[k]), med(host[k]), mean(host[k]));
+    }
+    std::fprintf(stderr, "[cycprof]   %-13s %7.3f | %7.3f   host %7.3f | %7.3f   (commit + restore + next submit)\n",
+                 "tail", med(gpu[kCycStart]), mean(gpu[kCycStart]), med(host[kCycStart]), mean(host[kCycStart]));
+    std::fflush(stderr);
 }
 
 void Qwen4Engine::print_kernel_profile() const {
@@ -1296,7 +1492,8 @@ void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
 // Public Forward & Generation APIs
 // ============================================================================
 
-void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logits, bool logits_last_only) {
+void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logits, bool logits_last_only,
+                                const int32_t * d_tokens) {
     if (T < 1 || T > kPrefillT) throw std::runtime_error("forward_trunk: T out of range");
     const auto & cfg = gguf_.config();
     const int n_trunk = (int)cfg.n_layer_main();
@@ -1312,9 +1509,32 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
 
+    const bool dev_inputs = d_tokens != nullptr && T <= kMaxT && gpu_decode_inputs();
+    double t_c0 = profile_enabled_ ? now_ms() : 0.0;
+    if (dev_inputs) {
+        // Tokens are on the device (e.g. MTP drafts): token_embd rows and PLE rows are gathered on the GPU, only
+        // pos0 and the two tokens before it come from the host (ring slot, no host sync: every decode cycle syncs
+        // at least once before the slot comes round again).
+        kp_begin("trunk T=" + std::to_string(T));
+        int32_t * slot = h_small_pin_.as<int32_t>() + 4 * (small_ring_++ & 3);
+        auto hist = [&](int idx) { return (idx >= 0 && idx < (int)token_history_.size()) ? token_history_[idx] : -1; };
+        slot[0] = pos0;
+        slot[1] = hist(pos0 - 2);
+        slot[2] = hist(pos0 - 1);
+        const int32_t * slot_dev = static_cast<const int32_t *>(dev_ptr(h_small_pin_)) + (slot - h_small_pin_.as<int32_t>());
+        const void * src[2] = {slot_dev, slot_dev + 1};
+        void * dst[2]       = {d_pos0_.ptr, d_ple_hist_.ptr};
+        const size_t nb[2]  = {sizeof(int32_t), 2 * sizeof(int32_t)};
+        launch_copy_from_host(src, dst, nb, 2, stream_);
+        launch_get_rows_q5_k(d_tok_embd_.as<BlockQ5_K>(), d_tokens, d_emb_.as<float>(), H, T, stream_);
+        PleGatherArgs a = ple_args_;
+        a.tokens = d_tokens;
+        a.hist   = d_ple_hist_.as<int32_t>();
+        a.out    = d_ple_emb_.as<float>();
+        launch_ple_gather(a, (int)gguf_.ple().n_heads, T, stream_);
+    } else {
     // 1. CPU embedding & PLE gather into pinned memory -> race-free H2D
     HIP_CHECK(hipStreamSynchronize(stream_));
-    double t_c0 = profile_enabled_ ? now_ms() : 0.0;
     gather_token_embd_cpu(tokens, T, h_emb_pin_.as<float>());
     gather_ple_embd_cpu(tokens, T, pos0, h_ple_pin_.as<float>());
 
@@ -1334,6 +1554,7 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
         if (allow_graph) {
             HIP_CHECK(hipMemcpyAsync(d_pos0_.ptr, &pos0, sizeof(int32_t), hipMemcpyHostToDevice, stream_));
         }
+    }
     }
     kp_mark("copy.h2d_emb");
     if (profile_enabled_) prof_.cpu_gather_ms += now_ms() - t_c0;
@@ -1366,7 +1587,9 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
             HIP_CHECK(hipGraphDestroy(g));
             resident_graph_ready_[T] = true;
         }
+        cp_stamp(kCycTrunkGraph);
         HIP_CHECK(hipGraphLaunch(resident_graphs_[T], stream_));
+        if (dev_inputs) flush_stream(2);
     } else {
         launch_hc_init(d_emb_.as<float>(), d_res_hc_.as<float>(), H, C, T, stream_);
         kp_mark("hc.init");
@@ -1588,7 +1811,8 @@ int32_t Qwen4Engine::argmax_trunk(int tok_idx) {
 }
 
 int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp,
-                                        float * d_h_out, bool compute_logits, bool sync_result) {
+                                        float * d_h_out, bool compute_logits, bool sync_result,
+                                        int32_t * d_tok_copy) {
     const auto & cfg = gguf_.config();
     const int il = (int)cfg.n_layer_main(); // 40
     const int H  = (int)cfg.n_embd;         // 2048
@@ -1606,10 +1830,10 @@ int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int
         slot[1] = pos_mtp;
         const int32_t * slot_dev = static_cast<const int32_t *>(dev_ptr(h_mtp_tok_pin_)) + (slot - h_mtp_tok_pin_.as<int32_t>());
         if (token >= 0) {
-            const void * src[2] = {slot_dev, slot_dev + 1};
-            void * dst[2]       = {d_mtp_tok_.ptr, d_pos0_mtp_.ptr};
-            const size_t nb[2]  = {sizeof(int32_t), sizeof(int32_t)};
-            launch_copy_from_host(src, dst, nb, 2, stream_);
+            const void * src[3] = {slot_dev, slot_dev + 1, slot_dev};
+            void * dst[3]       = {d_mtp_tok_.ptr, d_pos0_mtp_.ptr, d_tok_copy};
+            const size_t nb[3]  = {sizeof(int32_t), sizeof(int32_t), sizeof(int32_t)};
+            launch_copy_from_host(src, dst, nb, d_tok_copy ? 3 : 2, stream_);
         } else {
             const void * src[1] = {slot_dev + 1};
             void * dst[1]       = {d_pos0_mtp_.ptr};
@@ -1720,6 +1944,42 @@ void Qwen4Engine::run_mtp_draft_chain_greedy(int32_t first_token, int k, int pos
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
     for (int d = 0; d < k; ++d) out_tokens[d] = h_out_toks[d];
+}
+
+// Wait until all work queued on stream_ is done. Spin variant: a 1-thread kernel stores a fresh sequence number
+// into pinned memory; hipStreamQuery submits the queued work (Windows HIP holds launches back until a query /
+// sync), then the host spins on the flag; the final hipStreamSynchronize returns at once and keeps HIP's own
+// completion bookkeeping (and error reporting) intact.
+void Qwen4Engine::wait_stream() {
+    if (!spin_wait_) {
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        return;
+    }
+    const uint32_t seq = ++flag_seq_;
+    launch_signal_host(static_cast<uint32_t *>(const_cast<void *>(dev_ptr(h_flag_pin_))), seq, stream_);
+    (void)hipStreamQuery(stream_);
+    volatile const uint32_t * f = h_flag_pin_.as<uint32_t>();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 1; *f != seq; ++i) {
+        _mm_pause();
+        // never spin forever (a failed kernel would never write the flag): after 2 s let the sync report it
+        if ((i & 0xFFFF) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) break;
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+}
+
+void Qwen4Engine::run_mtp_draft_chain_dev(int32_t first_token, int k, int pos_mtp0) {
+    float * h_in  = d_h_mtp_a_.as<float>();
+    float * h_out = d_h_mtp_b_.as<float>();
+    for (int d = 0; d < k; ++d) {
+        (void)run_mtp_draft_step(d == 0 ? first_token : -1, h_in, pos_mtp0 + d, h_out, true, /*sync_result=*/false,
+                                 d == 0 ? d_verify_tok_.as<int32_t>() : nullptr);
+        const void * src[1] = {d_mtp_tok_.ptr};
+        void * dst[1]       = {d_verify_tok_.as<int32_t>() + d + 1};
+        const size_t nb[1]  = {sizeof(int32_t)};
+        launch_copy_from_host(src, dst, nb, 1, stream_);   // device -> device: draft d -> verify column d + 1
+        std::swap(h_in, h_out);
+    }
 }
 
 std::vector<int32_t> Qwen4Engine::generate_greedy_t1(int32_t first_token, int n_tokens, double & out_ms) {
@@ -2032,37 +2292,73 @@ GenerateResult Qwen4Engine::generate_stream(
         }
     }
 
-    // Helper: extract SparseDist for T rows from d_logits_[0..T-1] using fast GPU candidate filter
+    // Helper: raw (id, logit) candidates of T rows of d_logits_ (all logits within `margin` of the row max) via the
+    // GPU candidate filter; the full row on overflow (rare flat distributions).
     std::vector<float> host_full_fallback;
-    auto extract_dists = [&](int T_rows, int V_dim, SparseDist * out_dists) {
+    std::vector<LogitCandidate> raw_cands[kMaxT];
+    // Device-side drafts (run_mtp_draft_chain_dev) come back with the next sync: k ints -> h_mtp_tok_pin_[32..].
+    int dev_drafts_k = 0;
+    auto queue_draft_readback = [&]() {
+        if (dev_drafts_k <= 0) return;
+        const void * src[1] = {d_verify_tok_.as<int32_t>() + 1};
+        void * dst[1]       = {static_cast<int32_t *>(const_cast<void *>(dev_ptr(h_mtp_tok_pin_))) + 32};
+        const size_t nb[1]  = {(size_t)dev_drafts_k * sizeof(int32_t)};
+        launch_copy_from_host(src, dst, nb, 1, stream_);
+    };
+    auto extract_raw = [&](int T_rows, int V_dim, int stamp_id) {
         const float margin = std::max(18.0f, 16.0f * std::max(sp.temp, 1.0f) + std::fabs(sp.presence_penalty) + 2.0f);
         launch_logit_candidates_f32(d_logits_.as<float>(), V_dim, T_rows, margin, kMaxCands,
                                     d_argmax_id_.as<int32_t>(), d_max_val_.as<float>(),
                                     d_cands_.as<LogitCandidate>(), d_cand_cnts_.as<uint32_t>(), stream_);
-        HIP_CHECK(hipMemcpyAsync(h_cand_cnts_pin_.ptr, d_cand_cnts_.ptr,
-                                 (size_t)T_rows * sizeof(uint32_t), hipMemcpyDeviceToHost, stream_));
-        HIP_CHECK(hipStreamSynchronize(stream_));
+        cp_stamp(stamp_id);
+        if (cands_zero_copy_) {
+            launch_cands_to_host(d_cands_.as<LogitCandidate>(), d_cand_cnts_.as<uint32_t>(),
+                                 static_cast<LogitCandidate *>(const_cast<void *>(dev_ptr(h_cands_pin_))),
+                                 static_cast<uint32_t *>(const_cast<void *>(dev_ptr(h_cand_cnts_pin_))),
+                                 T_rows, kMaxCands, stream_);
+        } else {
+            HIP_CHECK(hipMemcpyAsync(h_cand_cnts_pin_.ptr, d_cand_cnts_.ptr,
+                                     (size_t)T_rows * sizeof(uint32_t), hipMemcpyDeviceToHost, stream_));
+        }
+        queue_draft_readback();
+        if (stamp_id == kCycTargetCands) cp_stamp(kCycReadback);
+        const auto tw0 = std::chrono::steady_clock::now();
+        wait_stream();
+        const auto tw1 = std::chrono::steady_clock::now();
         const uint32_t * cnts = h_cand_cnts_pin_.as<uint32_t>();
-
-        std::vector<LogitCandidate> cands;
         for (int t = 0; t < T_rows; ++t) {
+            const LogitCandidate * hc = h_cands_pin_.as<LogitCandidate>() + (size_t)t * kMaxCands;
             if (cnts[t] > 0 && (int)cnts[t] <= kMaxCands) {
-                HIP_CHECK(hipMemcpy(h_cands_pin_.as<LogitCandidate>() + (size_t)t * kMaxCands,
-                                    d_cands_.as<LogitCandidate>() + (size_t)t * kMaxCands,
-                                    (size_t)cnts[t] * sizeof(LogitCandidate), hipMemcpyDeviceToHost));
-                cands.assign(h_cands_pin_.as<LogitCandidate>() + (size_t)t * kMaxCands,
-                             h_cands_pin_.as<LogitCandidate>() + (size_t)t * kMaxCands + cnts[t]);
+                if (!cands_zero_copy_) {
+                    HIP_CHECK(hipMemcpy(const_cast<LogitCandidate *>(hc),
+                                        d_cands_.as<LogitCandidate>() + (size_t)t * kMaxCands,
+                                        (size_t)cnts[t] * sizeof(LogitCandidate), hipMemcpyDeviceToHost));
+                }
+                raw_cands[t].assign(hc, hc + cnts[t]);
             } else {
-                // Rare flat-distribution overflow fallback: read full row
                 host_full_fallback.resize((size_t)V_dim);
                 HIP_CHECK(hipMemcpy(host_full_fallback.data(),
                                     d_logits_.as<float>() + (size_t)t * V_dim,
                                     (size_t)V_dim * sizeof(float), hipMemcpyDeviceToHost));
-                cands.resize((size_t)V_dim);
-                for (int i = 0; i < V_dim; ++i) cands[i] = {i, host_full_fallback[i]};
+                raw_cands[t].resize((size_t)V_dim);
+                for (int i = 0; i < V_dim; ++i) raw_cands[t][i] = {i, host_full_fallback[i]};
             }
-            out_dists[t] = build_dist_from_cands(cands, sp, seen_mask);
         }
+        if (cp_.active) {
+            const auto tw2 = std::chrono::steady_clock::now();
+            cp_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+            cp_.raw_ms  += std::chrono::duration<double, std::milli>(tw2 - tw1).count();
+            for (int t = 0; t < T_rows; ++t) {
+                cp_.rows++;
+                cp_.cands += cnts[t];
+                cp_.overflow += (cnts[t] == 0 || (int)cnts[t] > kMaxCands);
+            }
+        }
+    };
+    // SparseDist for T rows (penalties use seen_mask as it is now).
+    auto extract_dists = [&](int T_rows, int V_dim, SparseDist * out_dists, int stamp_id) {
+        extract_raw(T_rows, V_dim, stamp_id);
+        for (int t = 0; t < T_rows; ++t) out_dists[t] = build_dist_from_cands(raw_cands[t], sp, seen_mask);
     };
 
     // 1. Multi-turn prefix KV reuse (exact match on token_history_ with strict extension!)
@@ -2160,6 +2456,8 @@ GenerateResult Qwen4Engine::generate_stream(
     SparseDist draft_dists[4];
     SparseDist target_dists[4];
 
+    cp_.active = cp_.on;
+    cp_.n = 0;
     while (res.n_gen < max_tokens && !is_cancelled()) {
         if (pos_ + 4 >= opts_.max_ctx) {
             res.finish_reason = "length";
@@ -2176,7 +2474,7 @@ GenerateResult Qwen4Engine::generate_stream(
             if (pure_greedy) {
                 cur_tok = argmax_trunk(0);
             } else {
-                extract_dists(1, V_full, target_dists);
+                extract_dists(1, V_full, target_dists, kCycTargetCands);
                 cur_tok = target_dists[0].sample(rng);
             }
             if (!emit_tok(cur_tok)) break;
@@ -2184,14 +2482,27 @@ GenerateResult Qwen4Engine::generate_stream(
         }
 
         // MTP Speculative Decode (n_draft = 1..3)
+        cp_stamp(kCycStart);
         const int rem_toks = max_tokens - res.n_gen;
         const int k_draft  = std::min(max_draft, rem_toks);
 
         verify_buf[0] = cur_tok;
         const int d_pos0 = pos_ - 1;
 
-        if (pure_greedy) {
+        const bool dev_cycle = (pure_greedy || spec_argmax_) && gpu_decode_inputs();
+        dev_drafts_k = 0;
+        if (dev_cycle) {
+            // Argmax drafts stay on the GPU and feed the verify pass directly (GPU token table + GPU PLE gather):
+            // no host round trip until the verify results come back.
+            run_mtp_draft_chain_dev(verify_buf[0], k_draft, d_pos0);
+            flush_stream(1);   // the GPU runs the drafts while the host submits the trunk graph
+            for (int d = 0; d < k_draft; ++d) verify_buf[d + 1] = -1;   // known after the next sync
+            dev_drafts_k = k_draft;
+            cp_stamp(kCycDraftDone);
+        } else if (pure_greedy || spec_argmax_) {
+            // Argmax drafts, whole chain on the GPU (one sync). Under sampling the trunk's own samples decide.
             run_mtp_draft_chain_greedy(verify_buf[0], k_draft, d_pos0, verify_buf + 1);
+            cp_stamp(kCycDraftDone);
         } else {
             // Stochastic drafts are sampled on the host from the draft candidates; the draft step itself
             // doesn't wait for its argmax (extract_dists syncs once).
@@ -2199,7 +2510,8 @@ GenerateResult Qwen4Engine::generate_stream(
             float * h_out = d_h_mtp_b_.as<float>();
             for (int d = 0; d < k_draft; ++d) {
                 (void)run_mtp_draft_step(verify_buf[d], h_in, d_pos0 + d, h_out, true, /*sync_result=*/false);
-                extract_dists(1, V_draft, &draft_dists[d]);
+                cp_stamp(kCycDraftDone);
+                extract_dists(1, V_draft, &draft_dists[d], kCycDraftCands);
                 verify_buf[d + 1] = draft_dists[d].sample(rng);
                 std::swap(h_in, h_out);
             }
@@ -2209,26 +2521,86 @@ GenerateResult Qwen4Engine::generate_stream(
         const int T = k_draft + 1;
         const int saved_pos  = pos_;
         const size_t saved_hist = token_history_.size();
-        forward_trunk(verify_buf, T, true);
+        forward_trunk(verify_buf, T, true, false, dev_cycle ? d_verify_tok_.as<int32_t>() : nullptr);
+        cp_stamp(kCycTrunkDone);
         res.mtp.verify_calls++;
+        // After the sync that ends the verify: the drafts are on the host, fix the placeholders.
+        auto fetch_drafts = [&]() {
+            if (dev_drafts_k <= 0) return;
+            const int32_t * hd = h_mtp_tok_pin_.as<int32_t>() + 32;
+            for (int d = 0; d < dev_drafts_k; ++d) {
+                verify_buf[d + 1] = hd[d];
+                token_history_[saved_hist + 1 + d] = hd[d];
+            }
+            if (check_dev_cycle_) {
+                // the verify's PLE input (GPU gather of the device tokens) must equal the host gather of the
+                // tokens now known on the host, with the committed history before them
+                const int H = (int)gguf_.config().n_embd;
+                std::vector<float> g((size_t)T * H), c((size_t)T * H);
+                HIP_CHECK(hipStreamSynchronize(stream_));
+                HIP_CHECK(hipMemcpy(g.data(), d_ple_emb_.ptr, g.size() * sizeof(float), hipMemcpyDeviceToHost));
+                gather_ple_embd_cpu(verify_buf, T, saved_pos, c.data());
+                dev_check_rows_ += T;
+                if (std::memcmp(g.data(), c.data(), g.size() * sizeof(float)) != 0) {
+                    dev_check_bad_++;
+                    std::fprintf(stderr, "[devcycle] PLE MISMATCH at pos %d (T=%d), %llu bad cycles, %llu rows checked\n",
+                                 saved_pos, T, (unsigned long long)dev_check_bad_, (unsigned long long)dev_check_rows_);
+                }
+            }
+        };
 
         int n_acc = 0;
         int32_t bonus_tok = 0;
 
         if (pure_greedy) {
             launch_argmax_rows_f32(d_logits_.as<float>(), V_full, T, d_argmax_id_.as<int32_t>(), stream_);
-            HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr,
-                                     (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
-            HIP_CHECK(hipStreamSynchronize(stream_));
+            cp_stamp(kCycTargetCands);
+            if (dev_cycle) {
+                const void * src[1] = {d_argmax_id_.ptr};
+                void * dst[1]       = {const_cast<void *>(dev_ptr(h_argmax_pin_))};
+                const size_t nb[1]  = {(size_t)T * sizeof(int32_t)};
+                launch_copy_from_host(src, dst, nb, 1, stream_);
+                queue_draft_readback();
+                cp_stamp(kCycReadback);
+            } else {
+                HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr,
+                                         (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
+            }
+            wait_stream();
             std::memcpy(target_argmax, h_argmax_pin_.ptr, (size_t)T * sizeof(int32_t));
+            fetch_drafts();
 
             while (n_acc < k_draft && target_argmax[n_acc] == verify_buf[n_acc + 1]) {
                 res.mtp.acc_by_slot[n_acc]++;
                 n_acc++;
             }
             bonus_tok = target_argmax[n_acc];
+        } else if (spec_argmax_) {
+            // Sample the target at each column in order with the request's RNG and keep going while the sample
+            // equals the draft: every produced token is a plain sample of the target, so the output has exactly
+            // the distribution (and RNG use) of non-speculative decoding. Row d's penalties see the accepted
+            // drafts before it.
+            extract_raw(T, V_full, kCycTargetCands);
+            fetch_drafts();
+            bonus_tok = -1;
+            const auto td_0 = std::chrono::steady_clock::now();
+            for (int d = 0; d <= k_draft; ++d) {
+                const SparseDist pd = build_dist_from_cands(raw_cands[d], sp, seen_mask);
+                const int32_t y = pd.sample(rng);
+                if (d < k_draft && y == verify_buf[d + 1]) {
+                    res.mtp.acc_by_slot[n_acc]++;
+                    n_acc++;
+                    if (need_seen && y >= 0 && y < V_full) seen_mask[y] = 1;
+                    continue;
+                }
+                bonus_tok = y;
+                break;
+            }
+            if (cp_.active) {
+                cp_.dist_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td_0).count();
+            }
         } else {
-            extract_dists(T, V_full, target_dists);
+            extract_dists(T, V_full, target_dists, kCycTargetCands);
             bool rejected = false;
             for (int d = 0; d < k_draft; ++d) {
                 const int32_t cand = verify_buf[d + 1];
@@ -2248,6 +2620,7 @@ GenerateResult Qwen4Engine::generate_stream(
             }
         }
         res.mtp.draft_accepted += n_acc;
+        cp_stamp(kCycHostDecided);
 
         // Emit accepted draft tokens + bonus token one by one (stopping immediately on EOS / stop / cancel!)
         bool keep_going = true;
@@ -2285,6 +2658,16 @@ GenerateResult Qwen4Engine::generate_stream(
     HIP_CHECK(hipStreamSynchronize(stream_));
     res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
     res.mtp.decode_ms = res.decode_ms;
+    if (check_dev_cycle_) {
+        std::fprintf(stderr, "[devcycle] PLE check: %llu rows checked, %llu bad cycles -> %s\n",
+                     (unsigned long long)dev_check_rows_, (unsigned long long)dev_check_bad_,
+                     dev_check_bad_ == 0 ? "OK" : "MISMATCH");
+    }
+    if (cp_.active) {
+        cp_stamp(kCycStart);   // closes the last cycle
+        cp_.active = false;
+        cp_report();
+    }
     return res;
 }
 
