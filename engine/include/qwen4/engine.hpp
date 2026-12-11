@@ -70,6 +70,8 @@ struct GenerateResult {
     std::vector<int32_t> tokens;
     int         n_prompt_total   = 0;
     int         n_prompt_reused  = 0;
+    int         n_cached_before  = 0;  // tokens held in KV/state before this request (prompt + generated of the last one)
+    int         n_prompt_common  = 0;  // longest common prefix of the prompt with that history (what a rewindable cache could reuse)
     int         n_gen            = 0;
     double      prefill_ms       = 0.0;
     double      decode_ms        = 0.0;

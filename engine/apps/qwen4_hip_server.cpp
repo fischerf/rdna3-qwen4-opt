@@ -756,12 +756,40 @@ int main(int argc, char ** argv) {
         }
     };
 
-    auto make_timings = [&](const qwen4::GenerateResult & gr) -> json {
+    // One log line per finished request (prefix-reuse analysis): mode cold = empty cache, reuse = prompt extended the
+    // cached history, full = prompt diverged -> everything recomputed although the first `common` tokens matched.
+    auto log_request = [&](const qwen4::GenerateResult & gr, const std::string & tag, double p_tps, double d_tps, double acc) {
+        const char * mode = gr.n_prompt_reused > 0 ? "reuse" : (gr.n_cached_before > 0 ? "full" : "cold");
+        char ts[32] = "";
+        const std::time_t now = std::time(nullptr);
+        std::tm tmv{};
+#ifdef _WIN32
+        localtime_s(&tmv, &now);
+#else
+        localtime_r(&now, &tmv);
+#endif
+        std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+        std::printf("[req] %s %s | mode=%s prompt=%d reused=%d common=%d cached=%d prefilled=%d"
+                    " prefill=%.0fms (%.0f t/s) | gen=%d decode=%.0fms (%.1f t/s) mtp=%.2f finish=%s\n",
+                    ts, tag.c_str(), mode, gr.n_prompt_total, gr.n_prompt_reused, gr.n_prompt_common, gr.n_cached_before,
+                    gr.n_prompt_total - gr.n_prompt_reused, gr.prefill_ms, p_tps, gr.n_gen, gr.decode_ms, d_tps, acc,
+                    gr.finish_reason.c_str());
+        std::fflush(stdout);
+    };
+    auto log_tag_of = [](const char * ep, const httplib::Request & req) -> std::string {
+        std::string ua = req.get_header_value("User-Agent");
+        if (ua.size() > 48) ua.resize(48);
+        for (char & c : ua) if (c == '"' || c < 0x20) c = '_';
+        return std::string(ep) + " ua=\"" + ua + "\"";
+    };
+
+    auto make_timings = [&](const qwen4::GenerateResult & gr, const std::string & log_tag) -> json {
         const int n_eval_prompt = std::max(1, gr.n_prompt_total - gr.n_prompt_reused);
         const double p_tps = gr.prefill_ms > 0.0 ? (double)n_eval_prompt / (gr.prefill_ms * 1e-3) : 0.0;
         const double d_tps = gr.decode_ms > 0.0 ? (double)gr.n_gen / (gr.decode_ms * 1e-3) : 0.0;
         const double acc   = gr.mtp.draft_proposed > 0
             ? (double)gr.mtp.draft_accepted / (double)gr.mtp.draft_proposed : 0.0;
+        log_request(gr, log_tag, p_tps, d_tps, acc);
         const auto & st = engine.stats();
         const double hit = (st.moe_cache_hits + st.moe_cache_misses) > 0
             ? (double)st.moe_cache_hits / (double)(st.moe_cache_hits + st.moe_cache_misses) : 1.0;
@@ -791,6 +819,7 @@ int main(int argc, char ** argv) {
     // ------------------------------------------------------------------------
     svr.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
         set_cors(res);
+        const std::string log_tag = log_tag_of("chat", req);
         json body;
         try {
             body = json::parse(req.body);
@@ -989,7 +1018,7 @@ int main(int argc, char ** argv) {
                         {"completion_tokens", gr.n_gen},
                         {"total_tokens", gr.n_prompt_total + gr.n_gen}
                     }},
-                    {"timings", make_timings(gr)}
+                    {"timings", make_timings(gr, log_tag)}
                 };
                 res.set_content(resp.dump(), "application/json");
             } catch (const std::exception & e) {
@@ -1002,7 +1031,7 @@ int main(int argc, char ** argv) {
         // SSE streaming response (streams reasoning_content, content, AND OpenAI delta.tool_calls!)
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&, prompt_ids, max_tokens, sp, stop_strs, stop_ids, enable_thinking, has_tools, tool_schemas,
+            [&, log_tag, prompt_ids, max_tokens, sp, stop_strs, stop_ids, enable_thinking, has_tools, tool_schemas,
              include_usage, req_model, req_id, created, think_end_id, tc_start_id, tc_end_id](size_t, httplib::DataSink & sink) -> bool {
                 std::lock_guard<std::mutex> lk(engine_mtx);
 
@@ -1112,7 +1141,7 @@ int main(int argc, char ** argv) {
                     json final_chunk = {
                         {"id", req_id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", req_model},
                         {"choices", json::array({{{"index", 0}, {"delta", json::object()}, {"finish_reason", finish_reason}}})},
-                        {"timings", make_timings(gr)}
+                        {"timings", make_timings(gr, log_tag)}
                     };
                     if (include_usage) {
                         final_chunk["usage"] = {
@@ -1137,6 +1166,7 @@ int main(int argc, char ** argv) {
     // ------------------------------------------------------------------------
     auto handle_completions = [&](const httplib::Request & req, httplib::Response & res) {
         set_cors(res);
+        const std::string log_tag = log_tag_of(req.path.c_str(), req);
         json body;
         try {
             body = json::parse(req.body);
@@ -1201,7 +1231,7 @@ int main(int argc, char ** argv) {
                         {"completion_tokens", gr.n_gen},
                         {"total_tokens", gr.n_prompt_total + gr.n_gen}
                     }},
-                    {"timings", make_timings(gr)}
+                    {"timings", make_timings(gr, log_tag)}
                 };
                 res.set_content(resp.dump(), "application/json");
             } catch (const std::exception & e) {
@@ -1213,7 +1243,7 @@ int main(int argc, char ** argv) {
 
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&, prompt_ids, max_tokens, sp, stop_strs, stop_ids, req_model, req_id, created](size_t, httplib::DataSink & sink) -> bool {
+            [&, log_tag, prompt_ids, max_tokens, sp, stop_strs, stop_ids, req_model, req_id, created](size_t, httplib::DataSink & sink) -> bool {
                 std::lock_guard<std::mutex> lk(engine_mtx);
                 auto send_sse = [&](const json & payload) -> bool {
                     std::string line = "data: " + payload.dump() + "\n\n";
@@ -1251,7 +1281,7 @@ int main(int argc, char ** argv) {
                     (void)send_sse({
                         {"id", req_id}, {"object", "text_completion"}, {"created", created}, {"model", req_model},
                         {"choices", json::array({{{"index", 0}, {"text", ""}, {"finish_reason", gr.finish_reason}}})},
-                        {"timings", make_timings(gr)}
+                        {"timings", make_timings(gr, log_tag)}
                     });
                     const char * done_line = "data: [DONE]\n\n";
                     sink.write(done_line, std::strlen(done_line));

@@ -2364,13 +2364,15 @@ GenerateResult Qwen4Engine::generate_stream(
     // 1. Multi-turn prefix KV reuse (exact match on token_history_ with strict extension!)
     int n_reused = 0;
     const int P = (int)prompt_tokens.size();
-    if (pos_ > 0 && pos_ == (int)token_history_.size() && P > pos_) {
-        bool match = true;
-        for (int i = 0; i < pos_; ++i) {
-            if (token_history_[i] != prompt_tokens[i]) { match = false; break; }
-        }
-        if (match) n_reused = pos_;
+    // Longest common prefix with the cached history (logged by the server: how much a rewindable cache could reuse).
+    int n_common = 0;
+    if (pos_ > 0 && pos_ == (int)token_history_.size()) {
+        const int lim = std::min(pos_, P);
+        while (n_common < lim && token_history_[n_common] == prompt_tokens[n_common]) ++n_common;
     }
+    res.n_cached_before = (pos_ == (int)token_history_.size()) ? pos_ : 0;
+    res.n_prompt_common = n_common;
+    if (pos_ > 0 && pos_ == (int)token_history_.size() && P > pos_ && n_common == pos_) n_reused = pos_;
 
     auto tp0 = std::chrono::steady_clock::now();
     if (n_reused == 0) {
