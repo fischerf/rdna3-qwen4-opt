@@ -1,5 +1,10 @@
 # rdna3-qwen4-opt
 
+> **Fork note (branch `windows-port`):** adds a native Windows build with the AMD HIP SDK and further decode
+> optimisations on top of [Theblackcat98/rdna3-qwen4-opt](https://github.com/Theblackcat98/rdna3-qwen4-opt).
+> See [Native Windows build](#native-windows-build-branch-windows-port) below; the Windows package with tray app is
+> [fischerf/qwen4-hip-engine](https://github.com/fischerf/qwen4-hip-engine).
+
 RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS`):
 1. **Phases 0–3 (`patches/0001`–`0006`)**: Mesa RADV Vulkan kernel fusions, multi-token MTP verify fusions, and `llama_moe_cache` / `fit.cpp` patches for `llama.cpp`.
 2. **Phase 4 (`engine/`)**: Standalone **bespoke C++20/HIP (`gfx1100`) inference engine** reading local multi-shard `UD-IQ4_XS` GGUF files directly — Wave32 `sudot4` quantized kernels, 16-lanes/superblock `Q5_K`/`Q4_K`, full `hipGraph` capture (resident + cached layers + `blk.40` MTP), 48K Infinity-Cache draft LM head, GPU MoE LRU cache (`94–97%` hit), zero-replay O(1) MTP rollback, and exact 2-pass FP16 256K Lightning Indexer + Sparse Flash Attention.
@@ -53,6 +58,32 @@ cmake --build engine/build -j "$(nproc)"
 ./engine/build/qwen4_hip_bench --ctx 65536  --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
 ./engine/build/qwen4_hip_bench --ctx 262144 --synth-ctx 250000 --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
 ```
+
+### Native Windows build (branch `windows-port`)
+
+Builds with the **AMD HIP SDK for Windows** (tested: 7.2.3, its clang 21) – no WSL, no ROCm-on-Linux.
+Needs: HIP SDK (`HIP_PATH`, default `C:\Program Files\AMD\ROCm`), **Visual Studio 2019/2022 or Build Tools with the
+C++ workload + Windows SDK** (clang uses the MSVC headers/libs; it finds them on its own, no developer prompt needed),
+**CMake ≥ 3.24** and **Ninja** on `PATH`. Runtime needs only the AMD driver (`amdhip64_7.dll`) and the VC++ runtime.
+
+```powershell
+$hip = 'C:/Program Files/AMD/ROCm'   # = %HIP_PATH% with forward slashes, no trailing slash
+cmake -S engine -B engine/build-win -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  "-DCMAKE_C_COMPILER=$hip/bin/clang.exe" "-DCMAKE_CXX_COMPILER=$hip/bin/clang++.exe" `
+  "-DCMAKE_HIP_COMPILER=$hip/bin/clang++.exe" "-DCMAKE_PREFIX_PATH=$hip" -DHIP_PLATFORM=amd
+cmake --build engine/build-win
+
+# tests: point them at the model (shard 1), then run engine\build-win\test_*.exe
+$env:QWEN4_MODEL = 'C:\Models\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+engine\build-win\test_kernels.exe
+engine\build-win\test_parity.exe
+
+# server (the engine uses HIP device 0: with an AMD iGPU present, select the dGPU, e.g. HIP_VISIBLE_DEVICES=1)
+engine\build-win\qwen4_hip_server.exe -m $env:QWEN4_MODEL --alias qwen4-35b-a3b -c 131072 --kv q4_0 --mtp 1 --port 8085
+```
+
+Ready-made Windows package (server + tray app with dashboard, launchers, self-test/benchmark), build scripts and
+measurements: [fischerf/qwen4-hip-engine](https://github.com/fischerf/qwen4-hip-engine), which uses this branch as a submodule.
 
 ### `qwen4_hip_server` Features
 - **OpenAI API**: `GET /health`, `GET /v1/models`, `GET /props`, `GET /metrics`, `POST /v1/chat/completions` (SSE `stream: true` & sync), `POST /v1/completions`, `POST /tokenize`, `POST /detokenize`.
