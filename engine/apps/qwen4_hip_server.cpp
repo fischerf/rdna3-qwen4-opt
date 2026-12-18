@@ -470,12 +470,18 @@ std::vector<int32_t> align_prompt_to_cache(const qwen4::Qwen4Engine & eng, const
     return out;
 }
 
+// Requests / cached tokens that only the realignment kept reusable, since server start (/metrics).
+std::atomic<uint64_t> g_realigned_requests{0};
+std::atomic<uint64_t> g_realigned_tokens{0};
+
 // Realign (see above) and log it; the result goes to generate_stream. Call with the engine locked.
 std::vector<int32_t> prompt_for_engine(const qwen4::Qwen4Engine & eng, const qwen4::Qwen4Tokenizer & tok,
                                        const std::vector<int32_t> & prompt) {
     int spots = 0;
     std::vector<int32_t> out = align_prompt_to_cache(eng, tok, prompt, &spots);
     if (spots > 0) {
+        g_realigned_requests.fetch_add(1);
+        g_realigned_tokens.fetch_add(eng.token_history().size());
         std::printf("[reuse] realigned %d re-tokenized stretch%s to the cached tokens (prompt %zu -> %zu tokens)\n",
                     spots, spots == 1 ? "" : "es", prompt.size(), out.size());
         std::fflush(stdout);
@@ -483,17 +489,36 @@ std::vector<int32_t> prompt_for_engine(const qwen4::Qwen4Engine & eng, const qwe
     return out;
 }
 
-// QWEN4_REUSE_DEBUG=1: when a request does not extend the cached history token for token, print where it diverges
-// (text before the divergence + the next tokens of the cache and of the new prompt). Call with the engine locked.
+// A follow-up request (prompt shares at least half of the cached history) that cannot reuse the cache logs one line
+// with the tokens where it leaves the cache: "[reuse] miss ...". QWEN4_REUSE_DEBUG=1 prints every non-extension
+// in detail (text before the divergence + the next tokens of the cache and of the new prompt). Call with the engine
+// locked, after prompt_for_engine.
 void debug_reuse_miss(const qwen4::Qwen4Engine & eng, const qwen4::Qwen4Tokenizer & tok, const std::vector<int32_t> & prompt) {
     static const bool on = [] { const char * e = std::getenv("QWEN4_REUSE_DEBUG"); return e && *e && *e != '0'; }();
-    if (!on) return;
     const auto & hist = eng.token_history();
     if (hist.empty() || eng.pos() != (int)hist.size()) return;
     const size_t lim = std::min(hist.size(), prompt.size());
     size_t c = 0;
     while (c < lim && hist[c] == prompt[c]) ++c;
     if (c == hist.size() && prompt.size() > hist.size()) return;   // clean extension: reused
+    if (!on) {
+        if (2 * c < hist.size()) return;                             // a different conversation, not a miss
+        auto piece = [&](int32_t t) {
+            std::string s = tok.decode({t}, false), o;
+            for (char ch : s) o += ch == '\n' ? std::string("\\n") : ch == '\r' ? std::string("\\r") : std::string(1, ch);
+            return o;
+        };
+        auto seq = [&](const std::vector<int32_t> & v, size_t from, size_t n) {
+            std::string o;
+            for (size_t i = from; i < std::min(v.size(), from + n); ++i) o += (i > from ? "|" : "") + piece(v[i]);
+            return o;
+        };
+        const size_t b = c > 6 ? c - 6 : 0;
+        std::printf("[reuse] miss %zu tokens before the cache end: ...%s >> cache '%s' vs prompt '%s'\n",
+                    hist.size() - c, seq(hist, b, c - b).c_str(), seq(hist, c, 8).c_str(), seq(prompt, c, 8).c_str());
+        std::fflush(stdout);
+        return;
+    }
     auto esc = [](const std::string & s) {
         std::string o;
         for (char ch : s) {
@@ -577,6 +602,21 @@ struct ServerMetrics {
     std::atomic<uint64_t> requests_total{0};
     std::atomic<uint64_t> tokens_generated_total{0};
     std::atomic<uint64_t> prompt_tokens_total{0};
+    // KV-cache reuse since server start. A "follow-up" is a request whose prompt shares at least half of the cached
+    // history (a continued conversation); a miss is a follow-up that could not reuse the cache (the client changed
+    // earlier history - the engine cannot rewind the recurrent state).
+    std::atomic<uint64_t> prompt_tokens_reused_total{0};
+    std::atomic<uint64_t> followup_requests_total{0};
+    std::atomic<uint64_t> reuse_requests_total{0};
+    std::atomic<uint64_t> reuse_miss_requests_total{0};
+    std::atomic<uint64_t> reuse_miss_tokens_total{0};      // common prefix tokens prefilled again in misses
+    std::atomic<uint64_t> prefill_big_tokens_total{0};     // prefills >= 512 tokens: for the average prefill rate
+    std::atomic<uint64_t> prefill_big_us_total{0};
+    // MTP drafts since server start (all / from the prompt-aware extra draft rows).
+    std::atomic<uint64_t> draft_proposed_total{0};
+    std::atomic<uint64_t> draft_accepted_total{0};
+    std::atomic<uint64_t> draft_extra_proposed_total{0};
+    std::atomic<uint64_t> draft_extra_accepted_total{0};
     double last_decode_tps = 0.0;
     double last_prefill_tps = 0.0;
     double last_mtp_acc = 0.0;
@@ -808,6 +848,26 @@ int main(int argc, char ** argv) {
            << "qwen4_vram_used_mib " << vs.sysfs_used_mib << "\n"
            << "# TYPE qwen4_vram_free_mib gauge\n"
            << "qwen4_vram_free_mib " << vs.sysfs_free_mib << "\n";
+        // KV-cache reuse and MTP draft counters since server start (shown by the tray under Details).
+        const auto ctr = [&os](const char * name, uint64_t v) {
+            os << "# TYPE " << name << " counter\n" << name << " " << v << "\n";
+        };
+        ctr("qwen4_prompt_tokens_reused_total", metrics.prompt_tokens_reused_total.load());
+        ctr("qwen4_followup_requests_total", metrics.followup_requests_total.load());
+        ctr("qwen4_reuse_requests_total", metrics.reuse_requests_total.load());
+        ctr("qwen4_reuse_miss_requests_total", metrics.reuse_miss_requests_total.load());
+        ctr("qwen4_reuse_miss_tokens_total", metrics.reuse_miss_tokens_total.load());
+        ctr("qwen4_realigned_requests_total", g_realigned_requests.load());
+        ctr("qwen4_realigned_tokens_total", g_realigned_tokens.load());
+        ctr("qwen4_draft_proposed_total", metrics.draft_proposed_total.load());
+        ctr("qwen4_draft_accepted_total", metrics.draft_accepted_total.load());
+        ctr("qwen4_draft_extra_proposed_total", metrics.draft_extra_proposed_total.load());
+        ctr("qwen4_draft_extra_accepted_total", metrics.draft_extra_accepted_total.load());
+        {
+            const uint64_t pt = metrics.prefill_big_tokens_total.load(), pus = metrics.prefill_big_us_total.load();
+            os << "# TYPE qwen4_prefill_tps_avg gauge\n"
+               << "qwen4_prefill_tps_avg " << (pus > 0 ? (double)pt / ((double)pus * 1e-6) : 0.0) << "\n";
+        }
         const auto wm = qwen4::VramGuard::query_wddm(0);
         if (wm.ok) {
             // Windows only: WDDM budget/usage of this process. spill = usage over budget = GPU memory WDDM keeps in
@@ -929,6 +989,24 @@ int main(int argc, char ** argv) {
         metrics.requests_total.fetch_add(1);
         metrics.tokens_generated_total.fetch_add((uint64_t)gr.n_gen);
         metrics.prompt_tokens_total.fetch_add((uint64_t)gr.n_prompt_total);
+        metrics.prompt_tokens_reused_total.fetch_add((uint64_t)std::max(0, gr.n_prompt_reused));
+        if (gr.n_cached_before > 0 && 2LL * gr.n_prompt_common >= gr.n_cached_before) {
+            metrics.followup_requests_total.fetch_add(1);
+            if (gr.n_prompt_reused > 0) {
+                metrics.reuse_requests_total.fetch_add(1);
+            } else {
+                metrics.reuse_miss_requests_total.fetch_add(1);
+                metrics.reuse_miss_tokens_total.fetch_add((uint64_t)gr.n_prompt_common);
+            }
+        }
+        if (n_eval_prompt >= 512 && gr.prefill_ms > 0.0) {
+            metrics.prefill_big_tokens_total.fetch_add((uint64_t)n_eval_prompt);
+            metrics.prefill_big_us_total.fetch_add((uint64_t)(gr.prefill_ms * 1000.0));
+        }
+        metrics.draft_proposed_total.fetch_add(gr.mtp.draft_proposed);
+        metrics.draft_accepted_total.fetch_add(gr.mtp.draft_accepted);
+        metrics.draft_extra_proposed_total.fetch_add(gr.mtp.draft_extra_proposed);
+        metrics.draft_extra_accepted_total.fetch_add(gr.mtp.draft_extra_accepted);
         metrics.last_decode_tps  = d_tps;
         metrics.last_prefill_tps = p_tps;
         metrics.last_mtp_acc     = acc;
