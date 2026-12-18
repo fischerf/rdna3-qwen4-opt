@@ -22,6 +22,10 @@ struct EngineOptions {
     bool        enable_mtp       = true;
     bool        use_ic_draft_head= true;  // 32K Infinity-Cache draft LM head (50 us!)
     int         draft_vocab_size = 32768;
+    // Prompt-aware draft vocabulary: up to this many token ids >= draft_vocab_size that occur in the prompt are added
+    // to the draft head per request (rows gathered from output.weight; 0 = off). Only affects which drafts are
+    // proposed - the verify pass keeps the output exact.
+    int         draft_extra      = 1024;
     size_t      vram_margin_mib  = 1792;  // Keep >= 1.75 GiB free for GNOME Wayland
     int         force_resident_moe = -1;  // -1 = auto from VramGuard; >=0 = override
 };
@@ -53,6 +57,8 @@ struct MtpStats {
     uint64_t draft_accepted    = 0;
     uint64_t verify_calls      = 0;
     uint64_t acc_by_slot[4]    = {};
+    uint64_t draft_extra_proposed = 0; // drafts taken from the prompt-aware extra rows (ids >= draft vocab)
+    uint64_t draft_extra_accepted = 0;
     double   decode_ms         = 0.0;
 };
 
@@ -136,6 +142,8 @@ public:
     void set_synthetic_context_len(int ctx_len);
 
     int pos() const { return pos_; }
+    // Tokens behind the KV cache (prompt + generated); only valid as a cache if pos() == token_history().size().
+    const std::vector<int32_t> & token_history() const { return token_history_; }
     const ModelConfig & config() const { return gguf_.config(); }
     const EngineStats & stats() const { return stats_; }
     void set_profile(bool enable) { profile_enabled_ = enable; prof_ = {}; }
@@ -326,7 +334,17 @@ private:
     DeviceBuffer d_out_hc_down_; // Q8_0 [8192, 256]
     DeviceBuffer d_out_hc_up_;   // Q8_0 [256, 8192]
     DeviceBuffer d_output_w_;    // Q6_K [2048, 248320]
-    DeviceBuffer d_draft_head_w_;// Q6_K [2048, 32768] (52.5 MiB -> fits in 80 MiB Infinity Cache!)
+    // IC draft head = the first draft_vocab_size rows of output.weight (a contiguous prefix: aliased, no copy).
+    const BlockQ6_K * draft_head_w_ = nullptr;
+    // Prompt-aware extra draft rows: [n_draft_extra_] Q6_K rows gathered from output.weight + their token ids.
+    int          n_draft_extra_ = 0;
+    DeviceBuffer d_draft_extra_w_;
+    DeviceBuffer d_draft_extra_ids_;
+    PinnedBuffer h_draft_extra_ids_pin_;
+    std::vector<int32_t>  draft_extra_ids_;          // current ids on the device (host copy)
+    std::vector<uint32_t> draft_extra_cnt_, draft_extra_last_; // per-token scratch for update_draft_extra
+    bool         draft_extra_recent_ = false;        // QWEN4_DRAFT_EXTRA_POLICY=recent: most recent instead of most frequent
+    void update_draft_extra(const std::vector<int32_t> & prompt_tokens);
     // GPU copy of token_embd (Q5_K, 333 MiB) for the MTP draft chain (QWEN4_GPU_TOKEMBD=0 disables it)
     DeviceBuffer d_tok_embd_;
     DeviceBuffer d_mtp_tok_;     // [1] int32_t: draft input token / draft argmax output (chained)
@@ -337,6 +355,7 @@ private:
     // by the GPU through its device pointer; with the GPU token table the trunk's inputs need no host round trip.
     bool          gpu_ple_ = false;
     void        * ple_registered_ = nullptr;
+    size_t        ple_registered_bytes_ = 0;
     PleGatherArgs ple_args_{};
     DeviceBuffer  d_verify_tok_;  // [kMaxT] int32 trunk input tokens on the device
     DeviceBuffer  d_ple_hist_;    // [2] int32 tokens at pos0-2, pos0-1 (-1 = none)

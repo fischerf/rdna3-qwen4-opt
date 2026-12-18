@@ -192,7 +192,12 @@ Qwen4Engine::~Qwen4Engine() {
         stream_ = nullptr;
     }
     // host_embd_ram_ (the registered memory) is freed after this body, so unregister here, after the last sync
-    if (ple_registered_) { (void)hipHostUnregister(ple_registered_); ple_registered_ = nullptr; }
+    if (ple_registered_) {
+        (void)hipHostUnregister(ple_registered_);
+        add_pinned_host_bytes(-(long long)ple_registered_bytes_);
+        ple_registered_ = nullptr;
+        ple_registered_bytes_ = 0;
+    }
 }
 
 void Qwen4Engine::set_use_hip_graph(bool enable) {
@@ -253,6 +258,7 @@ struct UploadStager {
     void init() {
         for (int i = 0; i < 2; ++i) {
             HIP_CHECK(hipHostMalloc(&buf[i], kChunk, hipHostMallocDefault));
+            add_pinned_host_bytes((long long)kChunk);
             HIP_CHECK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
             used[i] = false;
         }
@@ -264,6 +270,7 @@ struct UploadStager {
         for (int i = 0; i < 2; ++i) {
             (void)hipEventDestroy(ev[i]);
             (void)hipHostFree(buf[i]);
+            add_pinned_host_bytes(-(long long)kChunk);
             buf[i] = nullptr; ev[i] = nullptr;
         }
     }
@@ -371,10 +378,27 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     upload_tensor("output.weight",         d_output_w_);
 
     if (has_mtp && opts_.use_ic_draft_head) {
+        // Rows 0..dv-1 of output.weight are contiguous -> alias them (the former copy cost 82.6 MiB VRAM).
         const int dv = std::min((int)cfg.n_vocab, opts_.draft_vocab_size);
-        const size_t draft_bytes = (size_t)dv * (cfg.n_embd / 256) * sizeof(BlockQ6_K);
-        d_draft_head_w_.alloc(draft_bytes);
-        HIP_CHECK(hipMemcpy(d_draft_head_w_.ptr, d_output_w_.ptr, draft_bytes, hipMemcpyDeviceToDevice));
+        draft_head_w_ = d_output_w_.as<BlockQ6_K>();
+        n_draft_extra_ = std::max(0, std::min(opts_.draft_extra, (int)cfg.n_vocab - dv));
+        if (const char * e = std::getenv("QWEN4_DRAFT_EXTRA")) n_draft_extra_ = std::max(0, std::min(std::atoi(e), (int)cfg.n_vocab - dv));
+        if (const char * e = std::getenv("QWEN4_DRAFT_EXTRA_POLICY")) draft_extra_recent_ = std::strcmp(e, "recent") == 0;
+        if (n_draft_extra_ > 0) {
+            // Start with ids 0..n-1 (valid rows; duplicates of in-vocabulary tokens map to themselves).
+            const size_t row_bytes = (size_t)(cfg.n_embd / 256) * sizeof(BlockQ6_K);
+            d_draft_extra_w_.alloc((size_t)n_draft_extra_ * row_bytes);
+            HIP_CHECK(hipMemcpy(d_draft_extra_w_.ptr, d_output_w_.ptr, (size_t)n_draft_extra_ * row_bytes,
+                                hipMemcpyDeviceToDevice));
+            draft_extra_ids_.resize(n_draft_extra_);
+            for (int i = 0; i < n_draft_extra_; ++i) draft_extra_ids_[i] = i;
+            d_draft_extra_ids_.alloc((size_t)n_draft_extra_ * sizeof(int32_t));
+            HIP_CHECK(hipMemcpy(d_draft_extra_ids_.ptr, draft_extra_ids_.data(), (size_t)n_draft_extra_ * sizeof(int32_t),
+                                hipMemcpyHostToDevice));
+            h_draft_extra_ids_pin_.alloc((size_t)n_draft_extra_ * sizeof(int32_t));
+            draft_extra_cnt_.assign(cfg.n_vocab, 0);
+            draft_extra_last_.assign(cfg.n_vocab, 0);
+        }
     }
     // GPU token_embd for the MTP draft chain (embedding gather without a host round trip).
     {
@@ -408,6 +432,8 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
                                   pm.n_heads * pm.head_dim == cfg.n_embd;
             if (e == hipSuccess && dp && shape_ok) {
                 ple_registered_ = hp;
+                ple_registered_bytes_ = ple_info->nbytes;
+                add_pinned_host_bytes((long long)ple_info->nbytes);
                 gpu_ple_ = true;
                 ple_args_.table      = static_cast<const uint8_t *>(dp);
                 ple_args_.out_stride = (int)cfg.n_embd;
@@ -684,7 +710,7 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
 
     char ic_buf[32];
     if (has_mtp && opts_.use_ic_draft_head) {
-        std::snprintf(ic_buf, sizeof(ic_buf), "%dK", opts_.draft_vocab_size / 1024);
+        std::snprintf(ic_buf, sizeof(ic_buf), "%dK+%d", opts_.draft_vocab_size / 1024, n_draft_extra_);
     } else {
         std::snprintf(ic_buf, sizeof(ic_buf), "248K");
     }
@@ -1885,12 +1911,21 @@ int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int
             run_hc_mix(d_res_hc_.as<float>(),
                        mtp_w_.hc_head_norm, mtp_w_.hc_head_down, GgmlType::Q5_K,
                        mtp_w_.hc_head_up, GgmlType::Q5_K, false, 1);
-            const bool use_ic = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
+            const bool use_ic = opts_.use_ic_draft_head && draft_head_w_ != nullptr;
             const int V = use_ic ? std::min((int)cfg.n_vocab, opts_.draft_vocab_size) : (int)cfg.n_vocab;
-            const BlockQ6_K * w_head = use_ic ? d_draft_head_w_.as<BlockQ6_K>() : d_output_w_.as<BlockQ6_K>();
+            const BlockQ6_K * w_head = use_ic ? draft_head_w_ : d_output_w_.as<BlockQ6_K>();
             launch_gemv_q6_k(w_head, d_cur_q8_.as<BlockQ8_1>(), d_logits_.as<float>(), V, H, 1, 1.0f, stream_);
             kp_mark("mtp.draft_head");
-            launch_argmax_f32(d_logits_.as<float>(), d_tok_out, nullptr, V, stream_);
+            if (use_ic && n_draft_extra_ > 0) {
+                // Prompt-aware extra rows -> logits[V .. V+n); the argmax maps those columns back to token ids.
+                launch_gemv_q6_k(d_draft_extra_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(), d_logits_.as<float>() + V,
+                                 n_draft_extra_, H, 1, 1.0f, stream_);
+                kp_mark("mtp.draft_extra");
+                launch_argmax_mapped_f32(d_logits_.as<float>(), d_tok_out, V + n_draft_extra_,
+                                         d_draft_extra_ids_.as<int32_t>(), V, stream_);
+            } else {
+                launch_argmax_f32(d_logits_.as<float>(), d_tok_out, nullptr, V, stream_);
+            }
             kp_mark("mtp.argmax");
         }
     };
@@ -2248,6 +2283,44 @@ int32_t sample_residual(const SparseDist & p, const SparseDist & q, std::mt19937
 
 } // namespace
 
+// Prompt-aware draft vocabulary: the up to n_draft_extra_ token ids >= draft vocab that occur most often in the prompt
+// (ties: more recent; QWEN4_DRAFT_EXTRA_POLICY=recent: most recent) go into the extra draft rows. Free slots keep
+// in-vocabulary ids (their rows duplicate columns < V and map to the same token). Stream-ordered: a zero-copy kernel
+// uploads the ids, a gather kernel copies the rows; nothing is done if the set did not change.
+void Qwen4Engine::update_draft_extra(const std::vector<int32_t> & prompt) {
+    if (n_draft_extra_ <= 0 || draft_head_w_ == nullptr) return;
+    const auto & cfg = gguf_.config();
+    const int V  = (int)cfg.n_vocab;
+    const int dv = std::min(V, opts_.draft_vocab_size);
+    std::vector<int32_t> seen;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        const int32_t t = prompt[i];
+        if (t < dv || t >= V) continue;
+        if (draft_extra_cnt_[t]++ == 0) seen.push_back(t);
+        draft_extra_last_[t] = (uint32_t)i;
+    }
+    const size_t k = std::min(seen.size(), (size_t)n_draft_extra_);
+    const bool recent = draft_extra_recent_;
+    std::partial_sort(seen.begin(), seen.begin() + k, seen.end(), [&](int32_t a, int32_t b) {
+        if (!recent && draft_extra_cnt_[a] != draft_extra_cnt_[b]) return draft_extra_cnt_[a] > draft_extra_cnt_[b];
+        return draft_extra_last_[a] > draft_extra_last_[b];
+    });
+    std::vector<int32_t> ids(seen.begin(), seen.begin() + k);
+    for (int32_t t : seen) { draft_extra_cnt_[t] = 0; draft_extra_last_[t] = 0; }
+    std::sort(ids.begin(), ids.end());
+    for (int32_t i = 0; (int)ids.size() < n_draft_extra_; ++i) ids.push_back(i);
+    if (ids == draft_extra_ids_) return;
+
+    const size_t row_bytes = (size_t)(cfg.n_embd / 256) * sizeof(BlockQ6_K);
+    std::memcpy(h_draft_extra_ids_pin_.ptr, ids.data(), ids.size() * sizeof(int32_t));
+    const void * src[1] = {dev_ptr(h_draft_extra_ids_pin_)};
+    void * dst[1]       = {d_draft_extra_ids_.ptr};
+    const size_t nb[1]  = {ids.size() * sizeof(int32_t)};
+    launch_copy_from_host(src, dst, nb, 1, stream_);
+    launch_gather_rows(d_output_w_.ptr, d_draft_extra_w_.ptr, d_draft_extra_ids_.as<int32_t>(), n_draft_extra_, row_bytes, stream_);
+    draft_extra_ids_.swap(ids);
+}
+
 GenerateResult Qwen4Engine::generate_stream(
     const std::vector<int32_t> & prompt_tokens,
     int max_tokens,
@@ -2263,13 +2336,14 @@ GenerateResult Qwen4Engine::generate_stream(
     const auto & cfg = gguf_.config();
     const int V_full = (int)cfg.n_vocab;
     const bool has_mtp = (layers_.size() > cfg.n_layer_main());
-    const bool use_ic  = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
+    const bool use_ic  = opts_.use_ic_draft_head && draft_head_w_ != nullptr;
     const int V_draft  = use_ic ? std::min(V_full, opts_.draft_vocab_size) : V_full;
     const bool pure_greedy = (sp.temp <= 0.0f) && (sp.presence_penalty == 0.0f) && (sp.repeat_penalty == 1.0f);
 
     if ((int)prompt_tokens.size() >= opts_.max_ctx - 8) {
         throw std::runtime_error("Prompt length exceeds engine max_ctx");
     }
+    if (has_mtp && n_draft > 0) update_draft_extra(prompt_tokens);
 
     auto is_stop = [&](int32_t id) {
         for (int32_t s : stop_tokens) if (s == id) return true;
@@ -2622,6 +2696,13 @@ GenerateResult Qwen4Engine::generate_stream(
             }
         }
         res.mtp.draft_accepted += n_acc;
+        if (n_draft_extra_ > 0 && use_ic) {
+            for (int d = 0; d < k_draft; ++d) {
+                if (verify_buf[d + 1] < V_draft) continue;   // drafted from the prompt-aware extra rows
+                res.mtp.draft_extra_proposed++;
+                if (d < n_acc) res.mtp.draft_extra_accepted++;
+            }
+        }
         cp_stamp(kCycHostDecided);
 
         // Emit accepted draft tokens + bonus token one by one (stopping immediately on EOS / stop / cancel!)

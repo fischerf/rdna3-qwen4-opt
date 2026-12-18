@@ -77,6 +77,11 @@ target_compile_options(test_parity PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
 )
 
+# KV-cache quality: KL divergence of next-token distributions vs a stored reference run (e.g. Q4_0 vs Q8_0 KV)
+add_executable(test_kv_kld tests/test_kv_kld.cpp)
+target_link_libraries(test_kv_kld PRIVATE qwen4_engine)
+target_compile_options(test_kv_kld PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+
 add_executable(qwen4_hip_bench apps/qwen4_hip_bench.cpp)
 target_link_libraries(qwen4_hip_bench PRIVATE qwen4_engine)
 target_compile_options(qwen4_hip_bench PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
@@ -95,6 +100,10 @@ target_compile_options(qwen4_hip_server PRIVATE -O3 -Wall -Wextra -Wno-unused-pa
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE qwen4_core)
 target_compile_options(test_tokenizer PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+
+add_executable(test_draft_vocab tests/test_draft_vocab.cpp)
+target_link_libraries(test_draft_vocab PRIVATE qwen4_core)
+target_compile_options(test_draft_vocab PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 
 enable_testing()
 add_test(NAME tokenizer_unit COMMAND test_tokenizer)

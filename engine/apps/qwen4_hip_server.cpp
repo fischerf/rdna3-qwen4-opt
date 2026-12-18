@@ -39,6 +39,16 @@ int64_t unix_now() {
     return (int64_t)std::time(nullptr);
 }
 
+// VRAM the process uses beyond its WDDM budget: WDDM keeps that much of the process's GPU memory in system RAM (it still
+// counts as "local" usage in DXGI, the perf counter "Shared Usage" grows instead). Measured on the XTX (2026-12-18):
+// q8_0 KV at 256K = 958 MiB over budget -> ~1.3 GB moved, decode ~10 % slower; within budget nothing moves. The
+// non-local usage itself is no indicator (pinned host tables + a constant ~204 MiB of the HIP runtime).
+constexpr size_t kVramSpillWarnMiB = 64;
+
+size_t vram_spill_mib(const qwen4::WddmMemory & wm) {
+    return wm.local_mib > wm.budget_mib ? wm.local_mib - wm.budget_mib : 0;
+}
+
 std::string make_req_id(const char * prefix) {
     static std::atomic<uint64_t> counter{1};
     char buf[64];
@@ -372,18 +382,22 @@ std::vector<int32_t> format_qwen4_chat_tokens(
                         fn_name = tc.value("name", "");
                         if (tc.contains("arguments") && tc["arguments"].is_object()) args_obj = tc["arguments"];
                     }
-                    if (tc_start >= 0) push_tok(tc_start); else push_text("<tool_call>");
-                    push_text("\n<function=" + fn_name + ">\n");
+                    // One encode() for the whole call body: the model generates it as one text, and encoding the
+                    // pieces separately splits tokens at the seams (a value ending in "\n" + "\n</parameter>"
+                    // gives '\n','\n' instead of the generated '\n\n'), which breaks KV reuse.
+                    std::string body = "\n<function=" + fn_name + ">\n";
                     if (args_obj.is_object()) {
                         for (auto it = args_obj.begin(); it != args_obj.end(); ++it) {
-                            push_text("<parameter=" + it.key() + ">\n");
-                            if (it.value().is_string()) push_text(it.value().get<std::string>());
-                            else push_text(it.value().dump());
-                            push_text("\n</parameter>\n");
+                            body += "<parameter=" + it.key() + ">\n";
+                            body += it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
+                            body += "\n</parameter>\n";
                         }
                     }
-                    push_text("</function>\n");
-                    if (tc_end >= 0) push_tok(tc_end); else push_text("</tool_call>");
+                    body += "</function>\n";
+                    if (tc_start >= 0) push_tok(tc_start); else body = "<tool_call>" + body;
+                    if (tc_end < 0) body += "</tool_call>";
+                    push_text(body);
+                    if (tc_end >= 0) push_tok(tc_end);
                 }
             }
             push_tok(im_end);
@@ -408,6 +422,106 @@ std::vector<int32_t> format_qwen4_chat_tokens(
         push_tok(th_end);
     }
     return ids;
+}
+
+// KV reuse needs the new prompt to extend the cached history token for token. The client's history is re-rendered
+// and re-tokenized canonically, but the model sometimes generates a non-canonical split of the same text
+// (`est`+`ream` where encode() gives `estream`). Where the prompt and the cache are byte-identical, take the cached
+// tokens (the KV cache was computed from exactly those, and the model conditioned on them while generating).
+// Special tokens must match exactly; a stretch that only matches after more than kMaxRun tokens is a real change.
+// Returns the prompt to use (unchanged if it does not extend the cache as text); *n_spots = realigned stretches.
+std::vector<int32_t> align_prompt_to_cache(const qwen4::Qwen4Engine & eng, const qwen4::Qwen4Tokenizer & tok,
+                                           const std::vector<int32_t> & prompt, int * n_spots) {
+    constexpr size_t kMaxRun = 64;
+    *n_spots = 0;
+    const auto & hist = eng.token_history();
+    if (hist.empty() || eng.pos() != (int)hist.size() || prompt.size() <= hist.size()) return prompt;
+    size_t i = 0, j = 0;
+    while (i < hist.size() && j < prompt.size() && hist[i] == prompt[j]) { ++i; ++j; }
+    if (i == hist.size()) return prompt;                       // clean extension (or identical): nothing to do
+    int spots = 0;
+    std::string hb, pb;
+    while (i < hist.size()) {
+        if (j >= prompt.size()) return prompt;
+        if (hist[i] == prompt[j]) { ++i; ++j; continue; }
+        if (tok.is_special(hist[i]) || tok.is_special(prompt[j])) return prompt;
+        // Misaligned stretch: extend the shorter byte string until both are equal; every step must stay a prefix.
+        const size_t i0 = i, j0 = j;
+        hb = tok.token_bytes(hist[i++]);
+        pb = tok.token_bytes(prompt[j++]);
+        while (hb != pb) {
+            const size_t n = std::min(hb.size(), pb.size());
+            if (hb.compare(0, n, pb, 0, n) != 0) return prompt;
+            if (i - i0 > kMaxRun || j - j0 > kMaxRun) return prompt;
+            if (hb.size() < pb.size()) {
+                if (i >= hist.size() || tok.is_special(hist[i])) return prompt;
+                hb += tok.token_bytes(hist[i++]);
+            } else {
+                if (j >= prompt.size() || tok.is_special(prompt[j])) return prompt;
+                pb += tok.token_bytes(prompt[j++]);
+            }
+        }
+        ++spots;
+    }
+    if (j >= prompt.size()) return prompt;                     // must add at least one new token
+    std::vector<int32_t> out(hist);
+    out.insert(out.end(), prompt.begin() + j, prompt.end());
+    *n_spots = spots;
+    return out;
+}
+
+// Realign (see above) and log it; the result goes to generate_stream. Call with the engine locked.
+std::vector<int32_t> prompt_for_engine(const qwen4::Qwen4Engine & eng, const qwen4::Qwen4Tokenizer & tok,
+                                       const std::vector<int32_t> & prompt) {
+    int spots = 0;
+    std::vector<int32_t> out = align_prompt_to_cache(eng, tok, prompt, &spots);
+    if (spots > 0) {
+        std::printf("[reuse] realigned %d re-tokenized stretch%s to the cached tokens (prompt %zu -> %zu tokens)\n",
+                    spots, spots == 1 ? "" : "es", prompt.size(), out.size());
+        std::fflush(stdout);
+    }
+    return out;
+}
+
+// QWEN4_REUSE_DEBUG=1: when a request does not extend the cached history token for token, print where it diverges
+// (text before the divergence + the next tokens of the cache and of the new prompt). Call with the engine locked.
+void debug_reuse_miss(const qwen4::Qwen4Engine & eng, const qwen4::Qwen4Tokenizer & tok, const std::vector<int32_t> & prompt) {
+    static const bool on = [] { const char * e = std::getenv("QWEN4_REUSE_DEBUG"); return e && *e && *e != '0'; }();
+    if (!on) return;
+    const auto & hist = eng.token_history();
+    if (hist.empty() || eng.pos() != (int)hist.size()) return;
+    const size_t lim = std::min(hist.size(), prompt.size());
+    size_t c = 0;
+    while (c < lim && hist[c] == prompt[c]) ++c;
+    if (c == hist.size() && prompt.size() > hist.size()) return;   // clean extension: reused
+    auto esc = [](const std::string & s) {
+        std::string o;
+        for (char ch : s) {
+            if (ch == '\n') o += "\\n";
+            else if (ch == '\r') o += "\\r";
+            else if (ch == '\t') o += "\\t";
+            else o += ch;
+        }
+        return o;
+    };
+    auto toks = [&](const std::vector<int32_t> & v, size_t from, size_t n) {
+        std::string o;
+        for (size_t i = from; i < std::min(v.size(), from + n); ++i)
+            o += std::to_string(v[i]) + ":'" + esc(tok.decode({v[i]}, false)) + "' ";
+        return o;
+    };
+    const size_t b = c > 80 ? c - 80 : 0;
+    std::printf("[reuse-debug] cached=%zu prompt=%zu common=%zu (%zd tokens before the cache end)\n", hist.size(),
+                prompt.size(), c, (ptrdiff_t)hist.size() - (ptrdiff_t)c);
+    std::printf("[reuse-debug]   before: \"%s\"\n",
+                esc(tok.decode(std::vector<int32_t>(hist.begin() + b, hist.begin() + c), false)).c_str());
+    std::printf("[reuse-debug]   cache : %s\n", toks(hist, c, 24).c_str());
+    std::printf("[reuse-debug]   prompt: %s\n", toks(prompt, c, 24).c_str());
+    std::printf("[reuse-debug]   cache text : \"%s\"\n",
+                esc(tok.decode(std::vector<int32_t>(hist.begin() + c, hist.begin() + std::min(hist.size(), c + 120)), false)).c_str());
+    std::printf("[reuse-debug]   prompt text: \"%s\"\n",
+                esc(tok.decode(std::vector<int32_t>(prompt.begin() + c, prompt.begin() + std::min(prompt.size(), c + 120)), false)).c_str());
+    std::fflush(stdout);
 }
 
 // Streaming stop-string holdback filter: prevents partial stop strings from leaking out over SSE!
@@ -536,6 +650,7 @@ int main(int argc, char ** argv) {
             opts.kv_type = (kv == "q8_0") ? qwen4::KvQuantType::Q8_0 : qwen4::KvQuantType::Q4_0;
         } else if (a == "--mtp") n_draft = std::atoi(need("--mtp"));
         else if (a == "--draft-vocab") opts.draft_vocab_size = std::atoi(need("--draft-vocab"));
+        else if (a == "--draft-extra") opts.draft_extra = std::atoi(need("--draft-extra"));
         else if (a == "--ic-head") opts.use_ic_draft_head = (std::atoi(need("--ic-head")) != 0);
         else if (a == "--vram-margin") opts.vram_margin_mib = (size_t)std::atoi(need("--vram-margin"));
         else if (a == "--graph") use_graph = (std::atoi(need("--graph")) != 0);
@@ -564,6 +679,7 @@ int main(int argc, char ** argv) {
                 "  --kv <q4_0|q8_0>           KV cache quantization (default: q4_0)\n"
                 "  --mtp <0..3>               NextN MTP draft tokens (default: 2; 0 disables MTP)\n"
                 "  --draft-vocab <N>          Infinity-Cache draft head vocab (default: 49152)\n"
+                "  --draft-extra <N>          add up to N prompt tokens outside the draft vocab to the draft head (default: 1024, 0 = off)\n"
                 "  --vram-margin <MiB>        VRAM safety margin for desktop GPU (default: 1792)\n"
                 "  --temp / --top-p / --top-k / --min-p / --presence-penalty / --repeat-penalty\n"
                 "  --reasoning <on|off>       Default thinking mode (default: on)\n"
@@ -692,6 +808,21 @@ int main(int argc, char ** argv) {
            << "qwen4_vram_used_mib " << vs.sysfs_used_mib << "\n"
            << "# TYPE qwen4_vram_free_mib gauge\n"
            << "qwen4_vram_free_mib " << vs.sysfs_free_mib << "\n";
+        const auto wm = qwen4::VramGuard::query_wddm(0);
+        if (wm.ok) {
+            // Windows only: WDDM budget/usage of this process. spill = usage over budget = GPU memory WDDM keeps in
+            // system RAM because the GPU is too full -> slower decode.
+            os << "# TYPE qwen4_vram_budget_mib gauge\n"
+               << "qwen4_vram_budget_mib " << wm.budget_mib << "\n"
+               << "# TYPE qwen4_vram_local_mib gauge\n"
+               << "qwen4_vram_local_mib " << wm.local_mib << "\n"
+               << "# TYPE qwen4_vram_nonlocal_mib gauge\n"
+               << "qwen4_vram_nonlocal_mib " << wm.nonlocal_mib << "\n"
+               << "# TYPE qwen4_host_pinned_mib gauge\n"
+               << "qwen4_host_pinned_mib " << (qwen4::pinned_host_bytes() >> 20) << "\n"
+               << "# TYPE qwen4_vram_spill_mib gauge\n"
+               << "qwen4_vram_spill_mib " << vram_spill_mib(wm) << "\n";
+        }
         res.set_content(os.str(), "text/plain; version=0.0.4");
     });
 
@@ -770,10 +901,11 @@ int main(int argc, char ** argv) {
 #endif
         std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
         std::printf("[req] %s %s | mode=%s prompt=%d reused=%d common=%d cached=%d prefilled=%d"
-                    " prefill=%.0fms (%.0f t/s) | gen=%d decode=%.0fms (%.1f t/s) mtp=%.2f finish=%s\n",
+                    " prefill=%.0fms (%.0f t/s) | gen=%d decode=%.0fms (%.1f t/s) mtp=%.2f finish=%s xdraft=%llu/%llu\n",
                     ts, tag.c_str(), mode, gr.n_prompt_total, gr.n_prompt_reused, gr.n_prompt_common, gr.n_cached_before,
                     gr.n_prompt_total - gr.n_prompt_reused, gr.prefill_ms, p_tps, gr.n_gen, gr.decode_ms, d_tps, acc,
-                    gr.finish_reason.c_str());
+                    gr.finish_reason.c_str(), (unsigned long long)gr.mtp.draft_extra_accepted,
+                    (unsigned long long)gr.mtp.draft_extra_proposed);
         std::fflush(stdout);
     };
     auto log_tag_of = [](const char * ep, const httplib::Request & req) -> std::string {
@@ -906,6 +1038,8 @@ int main(int argc, char ** argv) {
 
         if (!stream) {
             std::lock_guard<std::mutex> lk(engine_mtx);
+            const std::vector<int32_t> run_ids = prompt_for_engine(engine, tokenizer, prompt_ids);
+            debug_reuse_miss(engine, tokenizer, run_ids);
             bool in_thinking = enable_thinking;
             bool in_tool_call = false;
             std::string reasoning_text;
@@ -917,7 +1051,7 @@ int main(int argc, char ** argv) {
 
             try {
                 auto gr = engine.generate_stream(
-                    prompt_ids, max_tokens, n_draft, sp, stop_ids,
+                    run_ids, max_tokens, n_draft, sp, stop_ids,
                     [&](int32_t tok) -> bool {
                         if (tok == think_end_id && in_thinking) {
                             reasoning_text += u8.flush();
@@ -1034,6 +1168,8 @@ int main(int argc, char ** argv) {
             [&, log_tag, prompt_ids, max_tokens, sp, stop_strs, stop_ids, enable_thinking, has_tools, tool_schemas,
              include_usage, req_model, req_id, created, think_end_id, tc_start_id, tc_end_id](size_t, httplib::DataSink & sink) -> bool {
                 std::lock_guard<std::mutex> lk(engine_mtx);
+                const std::vector<int32_t> run_ids = prompt_for_engine(engine, tokenizer, prompt_ids);
+                debug_reuse_miss(engine, tokenizer, run_ids);
 
                 auto send_sse = [&](const json & payload) -> bool {
                     std::string line = "data: " + payload.dump() + "\n\n";
@@ -1076,7 +1212,7 @@ int main(int argc, char ** argv) {
                 qwen4::GenerateResult gr;
                 try {
                     gr = engine.generate_stream(
-                        prompt_ids, max_tokens, n_draft, sp, stop_ids,
+                        run_ids, max_tokens, n_draft, sp, stop_ids,
                         [&](int32_t tok) -> bool {
                             if (tok == think_end_id && in_thinking) {
                                 std::string rem = u8.flush();
@@ -1198,13 +1334,15 @@ int main(int argc, char ** argv) {
 
         if (!stream) {
             std::lock_guard<std::mutex> lk(engine_mtx);
+            const std::vector<int32_t> run_ids = prompt_for_engine(engine, tokenizer, prompt_ids);
+            debug_reuse_miss(engine, tokenizer, run_ids);
             std::string text;
             qwen4::Utf8StreamBuffer u8;
             StopStringFilter stop_filt(stop_strs);
 
             try {
                 auto gr = engine.generate_stream(
-                    prompt_ids, max_tokens, n_draft, sp, stop_ids,
+                    run_ids, max_tokens, n_draft, sp, stop_ids,
                     [&](int32_t tok) -> bool {
                         if (tokenizer.is_special(tok)) return true;
                         std::string piece = u8.push(tokenizer.token_bytes(tok, true));
@@ -1245,6 +1383,8 @@ int main(int argc, char ** argv) {
             "text/event-stream",
             [&, log_tag, prompt_ids, max_tokens, sp, stop_strs, stop_ids, req_model, req_id, created](size_t, httplib::DataSink & sink) -> bool {
                 std::lock_guard<std::mutex> lk(engine_mtx);
+                const std::vector<int32_t> run_ids = prompt_for_engine(engine, tokenizer, prompt_ids);
+                debug_reuse_miss(engine, tokenizer, run_ids);
                 auto send_sse = [&](const json & payload) -> bool {
                     std::string line = "data: " + payload.dump() + "\n\n";
                     return sink.write(line.data(), line.size());
@@ -1253,7 +1393,7 @@ int main(int argc, char ** argv) {
                 StopStringFilter stop_filt(stop_strs);
                 try {
                     auto gr = engine.generate_stream(
-                        prompt_ids, max_tokens, n_draft, sp, stop_ids,
+                        run_ids, max_tokens, n_draft, sp, stop_ids,
                         [&](int32_t tok) -> bool {
                             if (tokenizer.is_special(tok)) return true;
                             std::string piece = u8.push(tokenizer.token_bytes(tok, true));
@@ -1300,6 +1440,19 @@ int main(int argc, char ** argv) {
                 host.c_str(), port, alias.c_str(), opts.max_ctx,
                 opts.kv_type == qwen4::KvQuantType::Q4_0 ? "q4_0" : "q8_0",
                 n_draft, vs.sysfs_used_mib, vs.total_mib, vs.sysfs_free_mib);
+    const auto wm = qwen4::VramGuard::query_wddm(0);
+    if (wm.ok) {
+        const size_t spill = vram_spill_mib(wm);
+        std::printf("[qwen4_hip_server] WDDM: VRAM budget %zu MiB, used %zu MiB (%s %zu MiB), system memory %zu MiB (pinned %zu MiB)\n",
+                    wm.budget_mib, wm.local_mib, spill > 0 ? "over budget by" : "headroom",
+                    spill > 0 ? spill : wm.budget_mib - wm.local_mib, wm.nonlocal_mib, qwen4::pinned_host_bytes() >> 20);
+        if (spill >= kVramSpillWarnMiB) {
+            std::printf("[qwen4_hip_server] WARNING: VRAM is full - Windows moved ~%zu MiB of the model into system RAM, "
+                        "decode is ~10 %% slower. Free VRAM on this GPU (run the display from another GPU, close apps or "
+                        "assign them to another GPU in Settings > System > Display > Graphics) or use a smaller context / "
+                        "--kv q4_0.\n", spill);
+        }
+    }
     std::fflush(stdout);
 
     if (!svr.listen(host, port)) {

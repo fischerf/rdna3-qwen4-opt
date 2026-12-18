@@ -715,7 +715,8 @@ __global__ __launch_bounds__(256)
 void kernel_argmax_multi_f32(
     const float * __restrict__ logits, size_t row_stride, int V,
     int32_t * __restrict__ out_ids, float * __restrict__ out_vals, uint32_t * __restrict__ out_counts,
-    float * __restrict__ part_val, int32_t * __restrict__ part_idx, uint32_t * __restrict__ tickets)
+    float * __restrict__ part_val, int32_t * __restrict__ part_idx, uint32_t * __restrict__ tickets,
+    const int32_t * __restrict__ id_map, int map_base)
 {
     __shared__ float   s_val[256];
     __shared__ int32_t s_idx[256];
@@ -751,7 +752,8 @@ void kernel_argmax_multi_f32(
     }
     argmax_block_reduce(bv, bi, s_val, s_idx);
     if (tid == 0) {
-        out_ids[row] = bi;
+        // Remapped columns (draft head extra rows): column map_base + j holds the row of token id_map[j].
+        out_ids[row] = (id_map != nullptr && bi >= map_base) ? id_map[bi - map_base] : bi;
         if (out_vals)   out_vals[row]   = bv;
         if (out_counts) out_counts[row] = 0u;
         tickets[row] = 0u; // ready for the next launch (kernels on a stream are serialized)
@@ -909,7 +911,33 @@ void launch_argmax_f32(
     g_argmax.ensure();
     hipLaunchKernelGGL(kernel_argmax_multi_f32, dim3(kArgmaxBlocks, 1), dim3(256), 0, stream,
                        logits, (size_t)V, V, out_id, out_val, (uint32_t *)nullptr,
-                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets);
+                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets, (const int32_t *)nullptr, 0);
+}
+
+void launch_argmax_mapped_f32(
+    const float * logits, int32_t * out_id, int V, const int32_t * id_map, int map_base, hipStream_t stream) {
+    g_argmax.ensure();
+    hipLaunchKernelGGL(kernel_argmax_multi_f32, dim3(kArgmaxBlocks, 1), dim3(256), 0, stream,
+                       logits, (size_t)V, V, out_id, (float *)nullptr, (uint32_t *)nullptr,
+                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets, id_map, map_base);
+}
+
+// dst row r (words_per_row uint32) = src row ids[r]; grid (n_rows), block 256.
+__global__ __launch_bounds__(256)
+void kernel_gather_rows_u32(const uint32_t * __restrict__ src, uint32_t * __restrict__ dst,
+                            const int32_t * __restrict__ ids, int words_per_row) {
+    const int r = blockIdx.x;
+    const uint32_t * s = src + (size_t)ids[r] * words_per_row;
+    uint32_t * d = dst + (size_t)r * words_per_row;
+    for (int i = threadIdx.x; i < words_per_row; i += 256) d[i] = s[i];
+}
+
+void launch_gather_rows(const void * src, void * dst, const int32_t * ids, int n_rows, size_t row_bytes,
+                        hipStream_t stream) {
+    if (n_rows <= 0) return;
+    if (row_bytes % 4 != 0) throw std::runtime_error("launch_gather_rows: row_bytes must be a multiple of 4");
+    hipLaunchKernelGGL(kernel_gather_rows_u32, dim3(n_rows), dim3(256), 0, stream,
+                       static_cast<const uint32_t *>(src), static_cast<uint32_t *>(dst), ids, (int)(row_bytes / 4));
 }
 
 void launch_argmax_rows_f32(
@@ -918,7 +946,7 @@ void launch_argmax_rows_f32(
     if (T > kArgmaxMaxRows) throw std::runtime_error("launch_argmax_rows_f32: too many rows");
     hipLaunchKernelGGL(kernel_argmax_multi_f32, dim3(kArgmaxBlocks, T), dim3(256), 0, stream,
                        logits, (size_t)V, V, out_ids, (float *)nullptr, (uint32_t *)nullptr,
-                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets);
+                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets, (const int32_t *)nullptr, 0);
 }
 
 void launch_logit_candidates_f32(
@@ -929,7 +957,7 @@ void launch_logit_candidates_f32(
     if (T > kArgmaxMaxRows) throw std::runtime_error("launch_logit_candidates_f32: too many rows");
     hipLaunchKernelGGL(kernel_argmax_multi_f32, dim3(kArgmaxBlocks, T), dim3(256), 0, stream,
                        logits, (size_t)V, V, out_argmax, out_max_val, out_counts,
-                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets);
+                       g_argmax.vals, g_argmax.idxs, g_argmax.tickets, (const int32_t *)nullptr, 0);
     hipLaunchKernelGGL(kernel_collect_logit_candidates_f32, dim3(64, T), dim3(256), 0, stream,
                        logits, out_max_val, out_cands, out_counts, V, margin, max_cands);
 }

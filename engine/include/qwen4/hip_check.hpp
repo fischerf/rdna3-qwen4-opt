@@ -1,6 +1,7 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include "qwen4/vram_guard.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -71,10 +72,11 @@ struct PinnedBuffer {
         if (n > 0) {
             HIP_CHECK(hipHostMalloc(&ptr, n, hipHostMallocDefault));
             bytes = n;
+            add_pinned_host_bytes((long long)n);
         }
     }
     void free() {
-        if (ptr) { (void)hipHostFree(ptr); ptr = nullptr; bytes = 0; }
+        if (ptr) { (void)hipHostFree(ptr); add_pinned_host_bytes(-(long long)bytes); ptr = nullptr; bytes = 0; }
     }
     template <typename T> T * as() const { return reinterpret_cast<T *>(ptr); }
 };

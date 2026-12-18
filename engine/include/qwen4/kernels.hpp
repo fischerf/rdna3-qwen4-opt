@@ -276,6 +276,15 @@ void launch_get_rows_q5_k(const BlockQ5_K * table, const int32_t * ids, float * 
 void launch_argmax_f32(
     const float * logits, int32_t * out_id, float * out_val, int V, hipStream_t stream);
 
+// Argmax over [V] where columns >= map_base are remapped: result j >= map_base -> id_map[j - map_base]
+// (draft head with extra rows gathered from output.weight; hipGraph-safe, the map lives in device memory).
+void launch_argmax_mapped_f32(
+    const float * logits, int32_t * out_id, int V, const int32_t * id_map, int map_base, hipStream_t stream);
+
+// dst row r = src row ids[r] (row_bytes a multiple of 4; ids in device memory).
+void launch_gather_rows(const void * src, void * dst, const int32_t * ids, int n_rows, size_t row_bytes,
+                        hipStream_t stream);
+
 struct LogitCandidate {
     int32_t id;
     float   logit;

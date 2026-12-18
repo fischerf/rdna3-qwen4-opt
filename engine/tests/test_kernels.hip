@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -644,6 +645,79 @@ int main() {
             std::printf("HC post-combine+norm fused T=%-3d   | res_diff=%.2e xn_diff=%.2e q8 off>1=%d | %7.2f us | %s\n",
                         T, max_r, max_x, q_diff, us, ok ? "PASS" : "FAIL");
         }
+    }
+
+    // Draft head with prompt-aware extra rows: mapped argmax over [V + n] (columns >= V remapped through id_map)
+    // and the row gather that fills the extra rows. Mapped argmax with id_map = nullptr must equal launch_argmax_f32.
+    {
+        qwen4::init_argmax_scratch();
+        const int V = 49152, NX = 1024, N = V + NX;
+        std::vector<float> h_l(N);
+        std::vector<int32_t> h_map(NX);
+        for (int i = 0; i < NX; ++i) h_map[i] = 200000 + 37 * i;
+        qwen4::DeviceBuffer d_l((size_t)N * 4), d_map((size_t)NX * 4), d_out(64), d_val(64);
+        HIP_CHECK(hipMemcpy(d_map.ptr, h_map.data(), d_map.bytes, hipMemcpyHostToDevice));
+        bool ok = true;
+        int n_cases = 0;
+        uint32_t seed = 12345u;
+        auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f; };
+        for (int c = 0; c < 64; ++c) {
+            for (int i = 0; i < N; ++i) h_l[i] = rnd() * 10.0f - 5.0f;
+            // max position: half in the extra region, half in the normal region, plus the edges
+            int pos = (c == 0) ? 0 : (c == 1) ? V - 1 : (c == 2) ? V : (c == 3) ? N - 1
+                    : (c & 1) ? V + (int)(rnd() * NX) % NX : (int)(rnd() * V) % V;
+            h_l[pos] = 9.0f;
+            HIP_CHECK(hipMemcpy(d_l.ptr, h_l.data(), d_l.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_argmax_mapped_f32(d_l.as<float>(), d_out.as<int32_t>(), N, d_map.as<int32_t>(), V, stream);
+            int32_t got = -1, got_plain = -1, got_old = -1;
+            HIP_CHECK(hipMemcpyAsync(&got, d_out.ptr, 4, hipMemcpyDeviceToHost, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+            const int32_t want = pos >= V ? h_map[pos - V] : pos;
+            // unmapped: nullptr map over the first V columns vs the old argmax
+            qwen4::launch_argmax_mapped_f32(d_l.as<float>(), d_out.as<int32_t>(), V, nullptr, 0, stream);
+            HIP_CHECK(hipMemcpyAsync(&got_plain, d_out.ptr, 4, hipMemcpyDeviceToHost, stream));
+            qwen4::launch_argmax_f32(d_l.as<float>(), d_out.as<int32_t>(), d_val.as<float>(), V, stream);
+            HIP_CHECK(hipMemcpyAsync(&got_old, d_out.ptr, 4, hipMemcpyDeviceToHost, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+            int want_plain = 0;
+            for (int i = 1; i < V; ++i) if (h_l[i] > h_l[want_plain]) want_plain = i;
+            if (got != want || got_plain != want_plain || got_old != want_plain) {
+                ok = false;
+                std::printf("  mapped argmax case %d: pos %d got %d want %d | plain %d old %d want %d\n",
+                            c, pos, got, want, got_plain, got_old, want_plain);
+            }
+            ++n_cases;
+        }
+        double us = bench_us(stream, [&]() {
+            qwen4::launch_argmax_mapped_f32(d_l.as<float>(), d_out.as<int32_t>(), N, d_map.as<int32_t>(), V, stream);
+        });
+        if (!ok) all_ok = false;
+        std::printf("Argmax mapped V=%d+%d (%d cases)  | %7.2f us | %s\n", V, NX, n_cases, us, ok ? "PASS" : "FAIL");
+
+        // gather rows: Q6_K rows of output.weight layout (1680 B), random ids incl. first/last row
+        const int R = 4096, NR = 1024;
+        const size_t RB = 1680;
+        std::vector<uint8_t> h_src((size_t)R * RB), h_dst((size_t)NR * RB);
+        for (auto & b : h_src) b = (uint8_t)(rnd() * 256.0f);
+        std::vector<int32_t> h_ids(NR);
+        for (int i = 0; i < NR; ++i) h_ids[i] = (int)(rnd() * R) % R;
+        h_ids[0] = 0; h_ids[NR - 1] = R - 1;
+        qwen4::DeviceBuffer d_src(h_src.size()), d_dst(h_dst.size()), d_ids((size_t)NR * 4);
+        HIP_CHECK(hipMemcpy(d_src.ptr, h_src.data(), h_src.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_ids.ptr, h_ids.data(), d_ids.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemset(d_dst.ptr, 0, d_dst.bytes));
+        qwen4::launch_gather_rows(d_src.ptr, d_dst.ptr, d_ids.as<int32_t>(), NR, RB, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(h_dst.data(), d_dst.ptr, h_dst.size(), hipMemcpyDeviceToHost));
+        int bad_rows = 0;
+        for (int r = 0; r < NR; ++r)
+            if (std::memcmp(h_dst.data() + (size_t)r * RB, h_src.data() + (size_t)h_ids[r] * RB, RB) != 0) ++bad_rows;
+        double us_g = bench_us(stream, [&]() {
+            qwen4::launch_gather_rows(d_src.ptr, d_dst.ptr, d_ids.as<int32_t>(), NR, RB, stream);
+        });
+        if (bad_rows) all_ok = false;
+        std::printf("Gather rows %d x %zu B             | bad rows %d | %7.2f us | %s\n", NR, RB, bad_rows, us_g,
+                    bad_rows ? "FAIL" : "PASS");
     }
 
     HIP_CHECK(hipStreamDestroy(stream));
