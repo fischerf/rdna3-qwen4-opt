@@ -475,6 +475,267 @@ void kernel_hc_post_combine_rmsnorm_q8(
     }
 }
 
+// ============================================================================================================
+// Fused 2-kernel HC mixer for decode / verify (T <= 4). The structure (K-sliced down GEMV with the RMS scale pulled
+// out of the dot product + last-block reduction, then an up GEMV whose epilogue applies the gate) follows the fused
+// HC mixer of Crimson (https://github.com/Maggus407/Crimson, MIT licence, kernels/inc/hc_down.glsl + hc_up.glsl).
+// It replaces post_combine(+norm) -> down GEMV -> up GEMV -> pre_gated (4 launches) with 2 launches, and the down
+// GEMV reads f32 activations instead of a Q8_1 copy. Unlike Crimson, the slice reduction is not done by a last block
+// (ticket) but redundantly by every part-B block (removes the serial tail; 16 L2 reads per value).
+//
+// A pending post-combine of the previous branch (res += branch_out * 2 sigmoid(inject_prev[s])) is folded in:
+// part A applies it on the fly (read only), part B applies it again and writes res back.
+//
+// fin layout per token (stride kHcFinStride): [0, LR) silu(lo) | [LR, LR+C) inject logits | [LR+C, LR+2C) scale_s
+// ============================================================================================================
+constexpr int kHcFinStride = 264;   // LR + 2 * C
+constexpr int kHcSlices    = 16;    // K = 8192 split into 16 slices of 512 (4 per stream)
+constexpr int kHcSliceK    = 512;
+constexpr int kHcDownRows  = 16;    // rows per part-A block (8 waves x 2 rows)
+constexpr int kHcUpPos     = 32;    // positions per part-B block (one Q8_1 block of cur)
+
+__device__ __forceinline__ uint32_t hc_load_u32(const void * p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+__device__ __forceinline__ float hc_fp16_to_f32(const void * p) {
+    __half h;
+    memcpy(&h, p, sizeof(h));
+    return __half2float(h);
+}
+
+// Part A: grid (ceil(M / 16), 16 slices), 256 threads.
+//   x = (res + pending combine) * gamma for the block's K slice (LDS), part[t][slice][row] = W_down[row, slice] . x,
+//   ssp[t][slice] = sum r^2 (rowgroup 0). The reduction over the slices happens in part B.
+template <int NT>
+__global__ __launch_bounds__(256)
+void kernel_hc_mix_down_q8_0(
+    const float * __restrict__ res, const float * __restrict__ branch_out, const float * __restrict__ fin_prev,
+    const float * __restrict__ gamma, const BlockQ8_0 * __restrict__ W, int M,
+    float * __restrict__ part, float * __restrict__ ssp)
+{
+    constexpr int H = 2048, HC = 8192, NBR = HC / 32, LR = 256;
+    __shared__ __align__(16) float s_x[NT][kHcSliceK];
+    __shared__ float s_red[8][NT];
+
+    const int slice   = blockIdx.y;
+    const int s       = slice >> 2;
+    const int k0      = slice * kHcSliceK;        // column in [0, HC)
+    const int i0      = (slice & 3) * kHcSliceK;  // column within the stream
+    const int tid     = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    // 1. r = res + pending combine, x = r * gamma (2 values per thread and token)
+    float ss[NT];
+    const float2 g2 = *reinterpret_cast<const float2 *>(gamma + k0 + 2 * tid);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float2 r = *reinterpret_cast<const float2 *>(res + (size_t)t * HC + k0 + 2 * tid);
+        if (branch_out) {
+            const float w = 2.0f / (1.0f + __expf(-fin_prev[(size_t)t * kHcFinStride + LR + s]));
+            const float2 b = *reinterpret_cast<const float2 *>(branch_out + (size_t)t * H + i0 + 2 * tid);
+            r.x += b.x * w;
+            r.y += b.y * w;
+        }
+        ss[t] = r.x * r.x + r.y * r.y;
+        s_x[t][2 * tid]     = r.x * g2.x;
+        s_x[t][2 * tid + 1] = r.y * g2.y;
+    }
+    if (blockIdx.x == 0) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float v = warp_sum32(ss[t]);
+            if (lane == 0) s_red[wave_id][t] = v;
+        }
+    }
+    __syncthreads();
+    if (blockIdx.x == 0 && tid < NT) {
+        float v = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) v += s_red[w][tid];
+        ssp[tid * kHcSlices + slice] = v;
+    }
+
+    // 2. 2 rows per wave; per iteration lanes 8j..8j+7 take block 4*it + j of the slice, 4 values each
+    const int row0 = blockIdx.x * kHcDownRows + wave_id * 2;
+    if (row0 >= M) return;
+    const int sub  = lane >> 3;
+    const int e4   = (lane & 7) * 4;
+    float acc0[NT], acc1[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    const bool has_r1 = row0 + 1 < M;
+    const BlockQ8_0 * w0 = W + (size_t)row0 * NBR + slice * (kHcSliceK / 32);
+    const BlockQ8_0 * w1 = has_r1 ? w0 + NBR : w0;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int b = it * 4 + sub;
+        const float d0 = hc_fp16_to_f32(&w0[b].d);
+        const float d1 = hc_fp16_to_f32(&w1[b].d);
+        const uint32_t q0 = hc_load_u32(w0[b].qs + e4);
+        const uint32_t q1 = hc_load_u32(w1[b].qs + e4);
+        const float a0 = (float)(int8_t)(q0 & 0xFFu), a1 = (float)(int8_t)((q0 >> 8) & 0xFFu);
+        const float a2 = (float)(int8_t)((q0 >> 16) & 0xFFu), a3 = (float)(int8_t)(q0 >> 24);
+        const float b0 = (float)(int8_t)(q1 & 0xFFu), b1 = (float)(int8_t)((q1 >> 8) & 0xFFu);
+        const float b2 = (float)(int8_t)((q1 >> 16) & 0xFFu), b3 = (float)(int8_t)(q1 >> 24);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4 xv = *reinterpret_cast<const float4 *>(&s_x[t][b * 32 + e4]);
+            acc0[t] += d0 * (a0 * xv.x + a1 * xv.y + a2 * xv.z + a3 * xv.w);
+            acc1[t] += d1 * (b0 * xv.x + b1 * xv.y + b2 * xv.z + b3 * xv.w);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v0 = warp_sum32(acc0[t]);
+        const float v1 = warp_sum32(acc1[t]);
+        if (lane == 0) {
+            part[(size_t)(t * kHcSlices + slice) * M + row0] = v0;
+            if (has_r1) part[(size_t)(t * kHcSlices + slice) * M + row0 + 1] = v1;
+        }
+    }
+}
+
+// Part B: grid (H / 32), 1024 threads. Every block first reduces part/ssp in fixed order (deterministic, identical in
+// all blocks): scale_s = rsqrt(mean r_s^2 + eps), li = 0.25 * sum_c scale[c / 4] * part[t][c][j],
+// lo = silu(li[0, LR)); block 0 also writes fin (lo | inject logits | scales).
+// Wave w then computes gate rows s * H + p0 + p for stream s = w / 8 and 4 positions (Q6_K, K = LR = 256, same lane
+// mapping as kernel_gemv_q6_k_shortk256). Epilogue (wave t < NT, lane = position):
+//   r = res + pending combine (written back), xn = r * scale_s * gamma, mixed = 0.25 * sum_s xn * sigmoid(gate)
+//   -> cur_f32 + cur_q8 (same quantization as kernel_hc_pre_gated).
+template <int NT>
+__global__ __launch_bounds__(1024)
+void kernel_hc_mix_up_q6_k(
+    float * __restrict__ res, const float * __restrict__ branch_out, const float * __restrict__ fin_prev,
+    const float * __restrict__ gamma, const BlockQ6_K * __restrict__ W,
+    const float * __restrict__ part, const float * __restrict__ ssp, int M, float eps,
+    float * __restrict__ fin, float * __restrict__ cur_f32, BlockQ8_1 * __restrict__ cur_q8)
+{
+    constexpr int H = 2048, HC = 8192, LR = 256, C = 4;
+    __shared__ __align__(16) float s_lo[NT][LR];
+    __shared__ float s_scale[NT][C];
+    __shared__ float s_g[NT][C][kHcUpPos];
+
+    const int p0      = blockIdx.x * kHcUpPos;
+    const int tid     = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    // 1. Reduce the part-A partials
+    if (tid < NT * C) {
+        const int t = tid >> 2, st = tid & 3;
+        const float * sp = ssp + t * kHcSlices + st * 4;
+        const float tot = ((sp[0] + sp[1]) + sp[2]) + sp[3];
+        s_scale[t][st] = rsqrtf(tot / (float)H + eps);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < NT * M; idx += 1024) {
+        const int t = idx / M;
+        const int j = idx - t * M;
+        float li = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < kHcSlices; ++c) li += s_scale[t][c >> 2] * part[(size_t)(t * kHcSlices + c) * M + j];
+        li *= 0.25f;
+        const float v = (j < LR) ? li / (1.0f + __expf(-li)) : li;
+        if (j < LR) s_lo[t][j] = v;
+        if (blockIdx.x == 0) fin[(size_t)t * kHcFinStride + j] = v;
+    }
+    if (blockIdx.x == 0 && tid < NT * C) {
+        const int t = tid >> 2, st = tid & 3;
+        fin[(size_t)t * kHcFinStride + M + st] = s_scale[t][st];
+    }
+    __syncthreads();
+
+    // 2. gate rows
+    const int half = lane >> 4;
+    const int quad = (lane >> 3) & 1;
+    const int l    = (lane & 7) * 4;
+    const int is   = l >> 4;
+    const int off_a = half * 128 + quad * 64 + l;
+    const int off_b = off_a + 32;
+    const int sc_a_idx = half * 8 + quad * 4 + is;
+    const int sc_b_idx = sc_a_idx + 2;
+    const int ql_shift = quad * 4;
+    const int qh_sh_a  = quad * 4;
+    const int qh_sh_b  = quad * 4 + 2;
+
+    float4 xa[NT], xb[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        xa[t] = *reinterpret_cast<const float4 *>(&s_lo[t][off_a]);
+        xb[t] = *reinterpret_cast<const float4 *>(&s_lo[t][off_b]);
+    }
+
+    const int s  = wave_id >> 3;
+    const int pb = (wave_id & 7) * 4;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int p = pb + k;
+        const BlockQ6_K * blk = W + (size_t)s * H + p0 + p;
+        const uint32_t qla = hc_load_u32(blk->ql + half * 64 + l);
+        const uint32_t qlb = hc_load_u32(blk->ql + half * 64 + 32 + l);
+        const uint32_t qh  = hc_load_u32(blk->qh + half * 32 + l);
+        const uint32_t va  = ((qla >> ql_shift) & 0x0F0F0F0Fu) | (((qh >> qh_sh_a) & 0x03030303u) << 4);
+        const uint32_t vb  = ((qlb >> ql_shift) & 0x0F0F0F0Fu) | (((qh >> qh_sh_b) & 0x03030303u) << 4);
+        const float d  = hc_fp16_to_f32(&blk->d);
+        const float da = d * (float)blk->scales[sc_a_idx];
+        const float db = d * (float)blk->scales[sc_b_idx];
+        const float wa0 = (float)((int)(va & 0xFFu) - 32);
+        const float wa1 = (float)((int)((va >> 8) & 0xFFu) - 32);
+        const float wa2 = (float)((int)((va >> 16) & 0xFFu) - 32);
+        const float wa3 = (float)((int)((va >> 24) & 0xFFu) - 32);
+        const float wb0 = (float)((int)(vb & 0xFFu) - 32);
+        const float wb1 = (float)((int)((vb >> 8) & 0xFFu) - 32);
+        const float wb2 = (float)((int)((vb >> 16) & 0xFFu) - 32);
+        const float wb3 = (float)((int)((vb >> 24) & 0xFFu) - 32);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float acc = da * (wa0 * xa[t].x + wa1 * xa[t].y + wa2 * xa[t].z + wa3 * xa[t].w)
+                      + db * (wb0 * xb[t].x + wb1 * xb[t].y + wb2 * xb[t].z + wb3 * xb[t].w);
+            acc = warp_sum32(acc);
+            if (lane == 0) s_g[t][s][p] = acc;
+        }
+    }
+    __syncthreads();
+
+    // 3. Epilogue
+    if (wave_id >= NT) return;
+    const int t = wave_id;
+    const int i = p0 + lane;
+    float * rt = res + (size_t)t * HC;
+    const float bo = branch_out ? branch_out[(size_t)t * H + i] : 0.0f;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        float r = rt[(size_t)c * H + i];
+        if (branch_out) {
+            const float w = 2.0f / (1.0f + __expf(-fin_prev[(size_t)t * kHcFinStride + LR + c]));
+            r += bo * w;
+            rt[(size_t)c * H + i] = r;
+        }
+        const float xn  = r * s_scale[t][c] * gamma[(size_t)c * H + i];
+        const float sig = 1.0f / (1.0f + __expf(-s_g[t][c][lane]));
+        sum += xn * sig;
+    }
+    sum *= (1.0f / (float)C);
+
+    cur_f32[(size_t)t * H + i] = sum;
+    const float amax = warp_max32(fabsf(sum));
+    const float d = amax / 127.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(sum * inv_d)));
+    BlockQ8_1 * dst = cur_q8 + (size_t)t * (H / 32) + blockIdx.x;
+    dst->qs[lane] = (int8_t)q;
+    const float q_sum = warp_sum32((float)q);
+    if (lane == 0) {
+        dst->d = f32_to_fp16(d);
+        dst->s = f32_to_fp16(d * q_sum);
+    }
+}
+
 // Shared-expert sigmoid gate: shexp_out[t, i] *= sigmoid(dot(w, x[t]))
 __global__ __launch_bounds__(256)
 void kernel_shexp_gate_scale(
@@ -690,6 +951,10 @@ ArgmaxScratch g_argmax;
 constexpr int kRouterMaxT = 1024;
 uint32_t * g_router_tickets = nullptr; // [kRouterMaxT], self-resetting
 
+// Fused HC mixer scratch (part A -> part B): partial dot products [4][16][260], sum-of-squares [4][16].
+float * g_hc_part = nullptr;
+float * g_hc_ssp = nullptr;
+
 __device__ __forceinline__ bool argmax_better(float v, int32_t i, float bv, int32_t bi) {
     return v > bv || (v == bv && i < bi);
 }
@@ -864,6 +1129,10 @@ void init_argmax_scratch() {
         HIP_CHECK(hipMalloc(&g_router_tickets, kRouterMaxT * sizeof(uint32_t)));
         HIP_CHECK(hipMemset(g_router_tickets, 0, kRouterMaxT * sizeof(uint32_t)));
     }
+    if (!g_hc_part) {
+        HIP_CHECK(hipMalloc(&g_hc_part, 4 * kHcSlices * 260 * sizeof(float)));
+        HIP_CHECK(hipMalloc(&g_hc_ssp, 4 * kHcSlices * sizeof(float)));
+    }
 }
 
 void launch_moe_router_fused(
@@ -887,6 +1156,42 @@ void launch_hc_post_combine_rmsnorm_q8(
     dim3 grid(C * T), block(256);
     hipLaunchKernelGGL(kernel_hc_post_combine_rmsnorm_q8, grid, block, 0, stream,
                        res_hc, block_out, lo_inject, lo_stride, inject_off, w_norm, xn_f32, xn_q8, H, C, eps, H);
+}
+
+static void check_hc_fused_shape(const char * who, int H, int C, int LR, int T) {
+    if (H != 2048 || C != 4 || LR != 256 || T < 1 || T > 4) throw std::runtime_error(std::string(who) + ": unsupported shape");
+}
+
+void launch_hc_mix_down_fused(
+    const float * res_hc, const float * branch_out, const float * fin_prev, const float * w_norm,
+    const BlockQ8_0 * w_down, int H, int C, int LR, int T, hipStream_t stream) {
+    check_hc_fused_shape("launch_hc_mix_down_fused", H, C, LR, T);
+    if (!g_hc_part) throw std::runtime_error("launch_hc_mix_down_fused: call init_argmax_scratch() first");
+    if ((branch_out == nullptr) != (fin_prev == nullptr)) throw std::runtime_error("launch_hc_mix_down_fused: branch_out/fin_prev");
+    const int M = LR + C;
+    dim3 grid((M + kHcDownRows - 1) / kHcDownRows, kHcSlices), block(256);
+    switch (T) {
+        case 1: hipLaunchKernelGGL(kernel_hc_mix_down_q8_0<1>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_down, M, g_hc_part, g_hc_ssp); break;
+        case 2: hipLaunchKernelGGL(kernel_hc_mix_down_q8_0<2>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_down, M, g_hc_part, g_hc_ssp); break;
+        case 3: hipLaunchKernelGGL(kernel_hc_mix_down_q8_0<3>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_down, M, g_hc_part, g_hc_ssp); break;
+        default: hipLaunchKernelGGL(kernel_hc_mix_down_q8_0<4>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_down, M, g_hc_part, g_hc_ssp); break;
+    }
+}
+
+void launch_hc_mix_up_fused(
+    float * res_hc, const float * branch_out, const float * fin_prev, const float * w_norm,
+    const BlockQ6_K * w_up, float * fin, float * cur_f32, BlockQ8_1 * cur_q8,
+    int H, int C, int LR, int T, float eps, hipStream_t stream) {
+    check_hc_fused_shape("launch_hc_mix_up_fused", H, C, LR, T);
+    if ((branch_out == nullptr) != (fin_prev == nullptr)) throw std::runtime_error("launch_hc_mix_up_fused: branch_out/fin_prev");
+    const int M = LR + C;
+    dim3 grid(H / kHcUpPos), block(1024);
+    switch (T) {
+        case 1: hipLaunchKernelGGL(kernel_hc_mix_up_q6_k<1>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_up, g_hc_part, g_hc_ssp, M, eps, fin, cur_f32, cur_q8); break;
+        case 2: hipLaunchKernelGGL(kernel_hc_mix_up_q6_k<2>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_up, g_hc_part, g_hc_ssp, M, eps, fin, cur_f32, cur_q8); break;
+        case 3: hipLaunchKernelGGL(kernel_hc_mix_up_q6_k<3>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_up, g_hc_part, g_hc_ssp, M, eps, fin, cur_f32, cur_q8); break;
+        default: hipLaunchKernelGGL(kernel_hc_mix_up_q6_k<4>, grid, block, 0, stream, res_hc, branch_out, fin_prev, w_norm, w_up, g_hc_part, g_hc_ssp, M, eps, fin, cur_f32, cur_q8); break;
+    }
 }
 
 void launch_copy_from_host(const void * const * src_dev, void * const * dst, const size_t * bytes, int n_seg,

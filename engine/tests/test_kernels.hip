@@ -647,6 +647,165 @@ int main() {
         }
     }
 
+    // Fused 2-kernel HC mixer (launch_hc_mix_down_fused + launch_hc_mix_up_fused) vs the production 4-kernel path
+    // (post_combine+norm -> Q8_0 down GEMV on Q8_1 -> Q6_K up GEMV -> pre_gated) and an f64 CPU reference.
+    // Real blk.0 hc_attn weights, T = 1..4, with a pending post-combine (pc=1) and without (pc=0).
+    // Errors are relative to max |ref|. The fused path keeps f32 activations, so it should be closer to the reference.
+    {
+        qwen4::init_argmax_scratch();
+        const int H = 2048, C = 4, HC = H * C, LR = 256, M = LR + C, FS = 264;
+        const float eps = 1e-6f;
+        const auto & tn = gguf.require_tensor("blk.0.hc_attn_norm.weight");
+        const auto & td = gguf.require_tensor("blk.0.hc_attn_down_inject.weight");
+        const auto & tu = gguf.require_tensor("blk.0.hc_attn_up.weight");
+        if (td.type != qwen4::GgmlType::Q8_0 || tu.type != qwen4::GgmlType::Q6_K || (int)td.ne[0] != HC || (int)td.ne[1] != M) {
+            std::printf("HC fused mixer                     | SKIP (unexpected tensor types/shapes)\n");
+        } else {
+            qwen4::DeviceBuffer d_wn(tn.nbytes), d_wd(td.nbytes), d_wu(tu.nbytes);
+            HIP_CHECK(hipMemcpy(d_wn.ptr, gguf.tensor_data(tn), tn.nbytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_wd.ptr, gguf.tensor_data(td), td.nbytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_wu.ptr, gguf.tensor_data(tu), tu.nbytes, hipMemcpyHostToDevice));
+            const float * h_wn = reinterpret_cast<const float *>(gguf.tensor_data(tn));
+            std::vector<float> h_wd((size_t)M * HC), h_wu((size_t)HC * LR);
+            for (int r = 0; r < M; ++r)
+                dequant_q8_0_row(reinterpret_cast<const qwen4::BlockQ8_0 *>(gguf.tensor_data(td)) + (size_t)r * (HC / 32), &h_wd[(size_t)r * HC], HC);
+            for (int r = 0; r < HC; ++r)
+                dequant_q6_k_row(reinterpret_cast<const qwen4::BlockQ6_K *>(gguf.tensor_data(tu)) + r, &h_wu[(size_t)r * LR], LR);
+
+            for (int pc = 1; pc >= 0; --pc) {
+                for (int T = 1; T <= 4; ++T) {
+                    if (pc == 0 && T != 1 && T != 4) continue;
+                    auto h_res = make_x(HC, T), h_y = make_x(H, T), h_inj = make_x(C, T);
+                    for (auto & f : h_res) f *= 4.0f; // residual stream larger than the branch output
+                    std::vector<float> h_lo_inj((size_t)T * M, 0.0f), h_fin_prev((size_t)T * FS, 0.0f);
+                    for (int t = 0; t < T; ++t)
+                        for (int c = 0; c < C; ++c) {
+                            h_lo_inj[(size_t)t * M + LR + c] = h_inj[(size_t)t * C + c];
+                            h_fin_prev[(size_t)t * FS + LR + c] = h_inj[(size_t)t * C + c];
+                        }
+
+                    // f64 CPU reference
+                    std::vector<double> r_cur((size_t)T * H), r_fin((size_t)T * M), r_res((size_t)T * HC);
+                    for (int t = 0; t < T; ++t) {
+                        std::vector<double> r(HC), xn(HC), li(M), lo(LR), gate(HC);
+                        for (int c = 0; c < C; ++c) {
+                            const double w = pc ? 2.0 / (1.0 + std::exp(-(double)h_inj[(size_t)t * C + c])) : 0.0;
+                            double ss = 0.0;
+                            for (int i = 0; i < H; ++i) {
+                                const double v = h_res[(size_t)t * HC + c * H + i] + h_y[(size_t)t * H + i] * w;
+                                r[c * H + i] = v;
+                                ss += v * v;
+                            }
+                            const double sc = 1.0 / std::sqrt(ss / H + eps);
+                            for (int i = 0; i < H; ++i) xn[c * H + i] = r[c * H + i] * sc * h_wn[c * H + i];
+                        }
+                        for (int j = 0; j < M; ++j) {
+                            double a = 0.0;
+                            for (int k = 0; k < HC; ++k) a += (double)h_wd[(size_t)j * HC + k] * xn[k];
+                            li[j] = 0.25 * a;
+                        }
+                        for (int k = 0; k < LR; ++k) lo[k] = li[k] / (1.0 + std::exp(-li[k]));
+                        for (int m = 0; m < HC; ++m) {
+                            double a = 0.0;
+                            for (int k = 0; k < LR; ++k) a += (double)h_wu[(size_t)m * LR + k] * lo[k];
+                            gate[m] = a;
+                        }
+                        for (int i = 0; i < H; ++i) {
+                            double s = 0.0;
+                            for (int c = 0; c < C; ++c) s += xn[c * H + i] / (1.0 + std::exp(-gate[c * H + i]));
+                            r_cur[(size_t)t * H + i] = 0.25 * s;
+                        }
+                        for (int j = 0; j < M; ++j) r_fin[(size_t)t * M + j] = j < LR ? lo[j] : li[j];
+                        for (int k = 0; k < HC; ++k) r_res[(size_t)t * HC + k] = r[k];
+                    }
+
+                    qwen4::DeviceBuffer d_res0(h_res.size() * 4), d_res1(h_res.size() * 4), d_y(h_y.size() * 4);
+                    qwen4::DeviceBuffer d_loinj((size_t)T * M * 4), d_fin_prev((size_t)T * FS * 4), d_fin((size_t)T * FS * 4);
+                    qwen4::DeviceBuffer d_xn((size_t)T * HC * 4), d_xnq((size_t)T * HC / 32 * sizeof(qwen4::BlockQ8_1));
+                    qwen4::DeviceBuffer d_gate((size_t)T * HC * 4), d_lo((size_t)T * M * 4);
+                    qwen4::DeviceBuffer d_cur0((size_t)T * H * 4), d_cur1((size_t)T * H * 4);
+                    qwen4::DeviceBuffer d_q0((size_t)T * H / 32 * sizeof(qwen4::BlockQ8_1)), d_q1((size_t)T * H / 32 * sizeof(qwen4::BlockQ8_1));
+                    HIP_CHECK(hipMemcpy(d_y.ptr, h_y.data(), d_y.bytes, hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(d_loinj.ptr, h_lo_inj.data(), d_loinj.bytes, hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(d_fin_prev.ptr, h_fin_prev.data(), d_fin_prev.bytes, hipMemcpyHostToDevice));
+                    const float * yb = pc ? d_y.as<float>() : nullptr;
+                    const float * fp = pc ? d_fin_prev.as<float>() : nullptr;
+
+                    auto run_old = [&]() {
+                        if (pc) {
+                            qwen4::launch_hc_post_combine_rmsnorm_q8(d_res0.as<float>(), d_y.as<float>(), d_loinj.as<float>(), M, LR,
+                                                                     d_wn.as<float>(), d_xn.as<float>(), d_xnq.as<qwen4::BlockQ8_1>(), H, C, T, eps, stream);
+                        } else {
+                            qwen4::launch_rmsnorm_q8_1(d_res0.as<float>(), d_wn.as<float>(), d_xn.as<float>(), d_xnq.as<qwen4::BlockQ8_1>(), H, C, T, eps, H, stream);
+                        }
+                        // lo/inject of this mixer go to d_lo (d_loinj keeps the previous mixer's inject logits)
+                        qwen4::launch_gemv_q8_0(d_wd.as<qwen4::BlockQ8_0>(), d_xnq.as<qwen4::BlockQ8_1>(), d_lo.as<float>(), M, HC, T, 0.25f, stream);
+                        qwen4::launch_gemv_q6_k_shortk256(d_wu.as<qwen4::BlockQ6_K>(), d_lo.as<float>(), d_gate.as<float>(), HC, T, M, true, stream);
+                        qwen4::launch_hc_pre_gated(d_xn.as<float>(), d_gate.as<float>(), d_cur0.as<float>(), d_q0.as<qwen4::BlockQ8_1>(), H, C, T, stream);
+                    };
+                    auto run_fused = [&]() {
+                        qwen4::launch_hc_mix_down_fused(d_res1.as<float>(), yb, fp, d_wn.as<float>(), d_wd.as<qwen4::BlockQ8_0>(),
+                                                        H, C, LR, T, stream);
+                        qwen4::launch_hc_mix_up_fused(d_res1.as<float>(), yb, fp, d_wn.as<float>(), d_wu.as<qwen4::BlockQ6_K>(),
+                                                      d_fin.as<float>(), d_cur1.as<float>(), d_q1.as<qwen4::BlockQ8_1>(), H, C, LR, T, eps, stream);
+                    };
+
+                    HIP_CHECK(hipMemcpy(d_res0.ptr, h_res.data(), d_res0.bytes, hipMemcpyHostToDevice));
+                    run_old();
+                    std::vector<float> c0((size_t)T * H), res0(h_res.size());
+                    HIP_CHECK(hipStreamSynchronize(stream));
+                    HIP_CHECK(hipMemcpy(c0.data(), d_cur0.ptr, d_cur0.bytes, hipMemcpyDeviceToHost));
+
+                    // fused: 50 repetitions from the same input must give bit-identical fin / cur (ticket reduction)
+                    std::vector<float> c1((size_t)T * H), fin((size_t)T * FS), res1(h_res.size()), c1b((size_t)T * H), finb((size_t)T * FS);
+                    std::vector<qwen4::BlockQ8_1> q1((size_t)T * H / 32), q1b((size_t)T * H / 32);
+                    int nondet = 0;
+                    for (int rep = 0; rep < 50; ++rep) {
+                        HIP_CHECK(hipMemcpy(d_res1.ptr, h_res.data(), d_res1.bytes, hipMemcpyHostToDevice));
+                        HIP_CHECK(hipMemset(d_fin.ptr, 0xFF, d_fin.bytes));
+                        run_fused();
+                        HIP_CHECK(hipStreamSynchronize(stream));
+                        auto & cc = rep ? c1b : c1;
+                        auto & ff = rep ? finb : fin;
+                        auto & qq = rep ? q1b : q1;
+                        HIP_CHECK(hipMemcpy(cc.data(), d_cur1.ptr, d_cur1.bytes, hipMemcpyDeviceToHost));
+                        HIP_CHECK(hipMemcpy(ff.data(), d_fin.ptr, d_fin.bytes, hipMemcpyDeviceToHost));
+                        HIP_CHECK(hipMemcpy(qq.data(), d_q1.ptr, d_q1.bytes, hipMemcpyDeviceToHost));
+                        if (rep == 0) HIP_CHECK(hipMemcpy(res1.data(), d_res1.ptr, d_res1.bytes, hipMemcpyDeviceToHost));
+                        if (rep && (std::memcmp(c1.data(), c1b.data(), c1.size() * 4) != 0 ||
+                                    std::memcmp(fin.data(), finb.data(), fin.size() * 4) != 0 ||
+                                    std::memcmp(q1.data(), q1b.data(), q1.size() * sizeof(qwen4::BlockQ8_1)) != 0)) ++nondet;
+                    }
+
+                    double max_ref = 0.0, e_old = 0.0, e_fused = 0.0, max_fin = 0.0, e_fin = 0.0, e_res = 0.0, max_res = 0.0;
+                    for (size_t i = 0; i < r_cur.size(); ++i) {
+                        max_ref = std::max(max_ref, std::fabs(r_cur[i]));
+                        e_old   = std::max(e_old,   std::fabs(r_cur[i] - c0[i]));
+                        e_fused = std::max(e_fused, std::fabs(r_cur[i] - c1[i]));
+                    }
+                    for (int t = 0; t < T; ++t)
+                        for (int j = 0; j < M; ++j) {
+                            const double ref = r_fin[(size_t)t * M + j];
+                            max_fin = std::max(max_fin, std::fabs(ref));
+                            e_fin = std::max(e_fin, std::fabs(ref - fin[(size_t)t * FS + j]));
+                        }
+                    for (size_t i = 0; i < r_res.size(); ++i) {
+                        max_res = std::max(max_res, std::fabs(r_res[i]));
+                        e_res = std::max(e_res, std::fabs(r_res[i] - res1[i]));
+                    }
+                    e_old /= max_ref; e_fused /= max_ref; e_fin /= max_fin; e_res /= max_res;
+
+                    double us_old = bench_us(stream, run_old);
+                    double us_fused = bench_us(stream, run_fused);
+                    const bool ok = nondet == 0 && e_fused < 1e-3 && e_fin < 1e-4 && e_res < 1e-6 && std::isfinite(e_fused);
+                    if (!ok) all_ok = false;
+                    std::printf("HC fused mixer pc=%d T=%d             | cur err fused=%.1e old=%.1e fin=%.1e res=%.1e nondet=%d | %6.2f us (old %6.2f) | %s\n",
+                                pc, T, e_fused, e_old, e_fin, e_res, nondet, us_fused, us_old, ok ? "PASS" : "FAIL");
+                }
+            }
+        }
+    }
+
     // Draft head with prompt-aware extra rows: mapped argmax over [V + n] (columns >= V remapped through id_map)
     // and the row gather that fills the extra rows. Mapped argmax with id_map = nullptr must equal launch_argmax_f32.
     {

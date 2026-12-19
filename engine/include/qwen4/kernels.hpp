@@ -48,6 +48,20 @@ void launch_hc_post_combine_rmsnorm_q8(
     float * res_hc, const float * block_out, const float * lo_inject, int lo_stride, int inject_off,
     const float * w_norm, float * xn_f32, BlockQ8_1 * xn_q8, int H, int C, int T, float eps, hipStream_t stream);
 
+// Fused 2-kernel HC mixer (T <= 4, H 2048, C 4, LR 256, Q8_0 down_inject + Q6_K up); needs init_argmax_scratch().
+// fin [T, 264]: silu(lo) [0, 256) | inject logits [256, 260) | per-stream RMS scale [260, 264).
+// branch_out + fin_prev (both or neither): pending post-combine res += branch_out * 2 sigmoid(fin_prev[256 + s]);
+// part A applies it on the fly, part B writes the combined residual back to res_hc.
+// Part B writes mixed = 0.25 * sum_s xn_s * sigmoid(gate_s) to cur_f32 / cur_q8 like launch_hc_pre_gated.
+// Part A writes partial sums to internal scratch; part B reduces them and writes fin.
+void launch_hc_mix_down_fused(
+    const float * res_hc, const float * branch_out, const float * fin_prev, const float * w_norm,
+    const BlockQ8_0 * w_down, int H, int C, int LR, int T, hipStream_t stream);
+void launch_hc_mix_up_fused(
+    float * res_hc, const float * branch_out, const float * fin_prev, const float * w_norm,
+    const BlockQ6_K * w_up, float * fin, float * cur_f32, BlockQ8_1 * cur_q8,
+    int H, int C, int LR, int T, float eps, hipStream_t stream);
+
 // Shared-expert sigmoid gate: shexp_out[t, :] *= sigmoid(dot(w_gate_inp, x[t]))
 void launch_shexp_gate_scale(
     const float * w_gate_inp, const float * x, float * shexp_out,

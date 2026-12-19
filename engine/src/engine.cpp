@@ -473,8 +473,13 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
         upload_tensor(blk_name(il, "hc_attn_up.weight"),          L.hc_attn_up,          &L.hc_up_type);
 
         upload_tensor(blk_name(il, "hc_ffn_norm.weight"),         L.hc_ffn_norm);
-        upload_tensor(blk_name(il, "hc_ffn_down_inject.weight"),  L.hc_ffn_down_inject);
-        upload_tensor(blk_name(il, "hc_ffn_up.weight"),           L.hc_ffn_up);
+        {
+            GgmlType ffn_down_type = L.hc_down_type, ffn_up_type = L.hc_up_type;
+            upload_tensor(blk_name(il, "hc_ffn_down_inject.weight"),  L.hc_ffn_down_inject, &ffn_down_type);
+            upload_tensor(blk_name(il, "hc_ffn_up.weight"),           L.hc_ffn_up,          &ffn_up_type);
+            if (ffn_down_type != L.hc_down_type || ffn_up_type != L.hc_up_type)
+                throw std::runtime_error("blk." + std::to_string(il) + ": hc_ffn and hc_attn weight types differ");
+        }
 
         if (L.is_recurrent) {
             upload_tensor(blk_name(il, "attn_qkv_gate.weight"),   L.attn_qkv_gate);
@@ -601,6 +606,9 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     d_hc_xn_q8_.alloc(kPrefillT * (8192 / 32) * sizeof(BlockQ8_1));
     d_hc_lo_inj_.alloc(kPrefillT * 260 * sizeof(float));
     d_hc_lo_q8_.alloc(kPrefillT * (256 / 32) * sizeof(BlockQ8_1));
+    d_hc_fin_[0].alloc(kMaxT * 264 * sizeof(float));
+    d_hc_fin_[1].alloc(kMaxT * 264 * sizeof(float));
+    hc_inj_ = d_hc_lo_inj_.as<float>();
     d_cur_f32_.alloc(kPrefillT * 2048 * sizeof(float));
     d_cur_q8_.alloc(kPrefillT * (2048 / 32) * sizeof(BlockQ8_1));
     d_branch_out_.alloc(kPrefillT * 2048 * sizeof(float));
@@ -623,10 +631,13 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     d_shexp_gate_.alloc(kPrefillT * sizeof(float));
     {
         const char * fz = std::getenv("QWEN4_FUSE");
-        const int mask = fz ? std::atoi(fz) : 7;
+        const int mask = fz ? std::atoi(fz) : 15;
         fuse_        = (mask & 1) != 0;
         fuse_router_ = (mask & 2) != 0;
         fuse_gate_   = (mask & 4) != 0;
+        fuse_hc_     = (mask & 8) != 0;
+        if (const char * e = std::getenv("QWEN4_HC_TMAX")) hc_fuse_tmax_ = std::max(0, std::min(std::atoi(e), (int)kMaxT));
+        if (const char * e = std::getenv("QWEN4_HC_DEFER")) hc_defer_ = e[0] != '0';
         const char * dd = std::getenv("QWEN4_MOE_DEDUP");
         moe_dedup_ = dd && dd[0] == '1';
     }
@@ -1109,6 +1120,11 @@ void Qwen4Engine::run_hc_mix(
     const int HC = H * C;                // 8192
     const int LR = (int)cfg.hc_lowrank;  // 256
     const int M_down = has_inject ? (LR + C) : LR;
+    if (hc_pend_fin_) throw std::logic_error("run_hc_mix: pending fused HC post-combine");
+    if (has_inject) {
+        hc_inj_ = d_hc_lo_inj_.as<float>();
+        hc_inj_stride_ = M_down;
+    }
 
     // 1. Grouped RMSNorm over 4 streams -> xn_f32 [T, 8192] & xn_q8 [T, 256]
     //    (norm_done: already produced by launch_hc_post_combine_rmsnorm_q8)
@@ -1143,6 +1159,37 @@ void Qwen4Engine::run_hc_mix(
                         d_cur_f32_.as<float>(), d_cur_q8_.as<BlockQ8_1>(),
                         H, C, T, stream_);
     kp_mark("hcmix.pre_gated");
+}
+
+void Qwen4Engine::run_hc_mix_fused(const DeviceBuffer & w_norm, const DeviceBuffer & w_down, const DeviceBuffer & w_up,
+                                   int T, int fin_idx) {
+    const auto & cfg = gguf_.config();
+    const int H  = (int)cfg.n_embd;
+    const int C  = (int)cfg.hc_count;
+    const int LR = (int)cfg.hc_lowrank;
+    float * fin = d_hc_fin_[fin_idx].as<float>();
+    const float * fin_prev = hc_pend_fin_;
+    if (fin_prev == fin) throw std::logic_error("run_hc_mix_fused: pending inject aliases the output buffer");
+    const float * bo = fin_prev ? d_branch_out_.as<float>() : nullptr;
+    launch_hc_mix_down_fused(d_res_hc_.as<float>(), bo, fin_prev, w_norm.as<float>(), w_down.as<BlockQ8_0>(),
+                             H, C, LR, T, stream_);
+    kp_mark("hcmix.fused_down");
+    launch_hc_mix_up_fused(d_res_hc_.as<float>(), bo, fin_prev, w_norm.as<float>(), w_up.as<BlockQ6_K>(),
+                           fin, d_cur_f32_.as<float>(), d_cur_q8_.as<BlockQ8_1>(), H, C, LR, T, cfg.rms_norm_eps, stream_);
+    kp_mark("hcmix.fused_up");
+    hc_pend_fin_ = nullptr;
+    hc_inj_ = fin;
+    hc_inj_stride_ = LR + 2 * C;
+}
+
+void Qwen4Engine::hc_flush_pending(int T) {
+    if (!hc_pend_fin_) return;
+    const auto & cfg = gguf_.config();
+    const int LR = (int)cfg.hc_lowrank;
+    launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(), hc_pend_fin_, LR + 2 * (int)cfg.hc_count, LR,
+                           (int)cfg.n_embd, (int)cfg.hc_count, T, stream_);
+    kp_mark("hc.post_combine");
+    hc_pend_fin_ = nullptr;
 }
 
 void Qwen4Engine::run_cached_moe_dma(int il, int T) {
@@ -1250,6 +1297,9 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
     const int C = (int)cfg.hc_count;    // 4
     const int LR = (int)cfg.hc_lowrank; // 256
     const int top_k_blocks = (int)(cfg.idx_top_k / 4); // 512
+    const bool hcf = hc_fused_ok(L, T);           // fused HC mixers (ffn always, attn unless PLE layer)
+    const bool hcf_attn = hcf && !L.is_ple;
+    if (!hcf_attn) hc_flush_pending(T);          // the PLE inject and the old mixer read d_res_hc_
 
     // 0. Layer-1 PLE N-gram Engram injection (BEFORE hc_attn_mix!)
     if (L.is_ple) {
@@ -1267,9 +1317,14 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
 
     // 1. Attention HC Pre-Mix
     if (attn_norm_done && L.is_ple) throw std::runtime_error("run_layer_pre_router: PLE layer can't take a pre-computed norm");
-    run_hc_mix(d_res_hc_.as<float>(),
-               L.hc_attn_norm, L.hc_attn_down_inject, L.hc_down_type,
-               L.hc_attn_up, L.hc_up_type, true, T, attn_norm_done);
+    if (hcf_attn) {
+        // attn_norm_done is irrelevant here: the previous layer deferred its post-combine (hc_pend_fin_) instead
+        run_hc_mix_fused(L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, T, 0);
+    } else {
+        run_hc_mix(d_res_hc_.as<float>(),
+                   L.hc_attn_norm, L.hc_attn_down_inject, L.hc_down_type,
+                   L.hc_attn_up, L.hc_up_type, true, T, attn_norm_done);
+    }
 
     // 2. Token Mixer: GDN (30 layers) or QSA + Lightning Indexer (10 trunk + blk.40)
     if (L.is_recurrent) {
@@ -1350,23 +1405,32 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
         kp_mark("qsa.out_gemv");
     }
 
-    // 3. Attention HC Post-Combine (fused with the FFN pre-mix norm)
-    if (fuse_) {
-        launch_hc_post_combine_rmsnorm_q8(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                                          d_hc_lo_inj_.as<float>(), LR + C, LR,
-                                          L.hc_ffn_norm.as<float>(), d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
-                                          H, C, T, cfg.rms_norm_eps, stream_);
-        kp_mark("hc.post_combine_norm");
+    // 3. + 4. Attention HC Post-Combine + FFN HC Pre-Mix
+    if (hcf) {
+        if (hcf_attn && hc_defer_) {
+            hc_pend_fin_ = hc_inj_; // attn post-combine is applied inside the fused FFN mixer
+        } else {                // PLE layer: old attn mixer -> plain post-combine
+            launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                                   hc_inj_, hc_inj_stride_, LR, H, C, T, stream_);
+            kp_mark("hc.post_combine");
+        }
+        run_hc_mix_fused(L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, T, 1);
     } else {
-        launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                               d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
-        kp_mark("hc.post_combine");
+        if (fuse_) {
+            launch_hc_post_combine_rmsnorm_q8(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                                              hc_inj_, hc_inj_stride_, LR,
+                                              L.hc_ffn_norm.as<float>(), d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
+                                              H, C, T, cfg.rms_norm_eps, stream_);
+            kp_mark("hc.post_combine_norm");
+        } else {
+            launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                                   hc_inj_, hc_inj_stride_, LR, H, C, T, stream_);
+            kp_mark("hc.post_combine");
+        }
+        run_hc_mix(d_res_hc_.as<float>(),
+                   L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_down_type,
+                   L.hc_ffn_up, L.hc_up_type, true, T, /*norm_done=*/fuse_);
     }
-
-    // 4. FFN HC Pre-Mix
-    run_hc_mix(d_res_hc_.as<float>(),
-               L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_down_type,
-               L.hc_ffn_up, L.hc_up_type, true, T, /*norm_done=*/fuse_);
 
     // 5. Launch MoE Router FIRST so non-resident layers overlap router D2H + LRU + PCIe DMA with Shared Expert!
     if (fuse_router_ && T <= 4) { // prefill (T > 4): the 2-kernel router is faster
@@ -1431,7 +1495,7 @@ void Qwen4Engine::run_layer_post_moe(int il, int T) {
                                      d_router_ews_.as<float>(), d_shexp_out_.as<float>(),
                                      d_branch_out_.as<float>(), H, 512, n_used, T, stream_);
     launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                           d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
+                           hc_inj_, hc_inj_stride_, LR, H, C, T, stream_);
 }
 
 void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
@@ -1496,15 +1560,18 @@ void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
                 H, 512, (int)cfg.n_expert_used, T, stream_);
             kp_mark("moe.down");
         }
-        if (next_attn_norm) {
+        // next_attn_norm is always &layers_[il + 1].hc_attn_norm (resident loop, next layer not PLE)
+        if (hc_defer_ && next_attn_norm && il + 1 < (int)layers_.size() && hc_fused_ok(L, T) && hc_fused_ok(layers_[il + 1], T)) {
+            hc_pend_fin_ = hc_inj_; // deferred: the next layer's fused attn mixer applies this post-combine
+        } else if (next_attn_norm) {
             launch_hc_post_combine_rmsnorm_q8(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                                              d_hc_lo_inj_.as<float>(), LR + C, LR,
+                                              hc_inj_, hc_inj_stride_, LR,
                                               next_attn_norm->as<float>(), d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
                                               H, C, T, cfg.rms_norm_eps, stream_);
             kp_mark("hc.post_combine_norm");
         } else {
             launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                                   d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
+                                   hc_inj_, hc_inj_stride_, LR, H, C, T, stream_);
             kp_mark("hc.post_combine");
         }
     } else {
@@ -1658,7 +1725,7 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
                 512, H, (int)cfg.n_expert, (int)cfg.n_expert_used, T, stream_);
 
             launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
-                                   d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
+                                   hc_inj_, hc_inj_stride_, LR, H, C, T, stream_);
 
             if (il + 2 < n_trunk) {
                 HIP_CHECK(hipEventRecord(ev_prefill_use_[buf], stream_));
@@ -1711,6 +1778,7 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
     }
 
     // 4. Save trunk residual for MTP head before final mixer
+    hc_flush_pending(T);
     HIP_CHECK(hipMemcpyAsync(d_h_nextn_.ptr, d_res_hc_.ptr, (size_t)T * 8192 * sizeof(float),
                              hipMemcpyDeviceToDevice, stream_));
     kp_mark("copy.h_nextn");

@@ -283,6 +283,10 @@ private:
         const DeviceBuffer & w_norm, const DeviceBuffer & w_down, GgmlType down_type,
         const DeviceBuffer & w_up, GgmlType up_type,
         bool has_inject, int T, bool norm_done = false);
+    // Fused HC mixer (hc_fused_ok): consumes the pending post-combine, writes d_hc_fin_[fin_idx] + d_cur_f32_/q8_.
+    void run_hc_mix_fused(const DeviceBuffer & w_norm, const DeviceBuffer & w_down, const DeviceBuffer & w_up,
+                          int T, int fin_idx);
+    void hc_flush_pending(int T);
     // attn_norm_done: the previous layer already produced this layer's attention pre-mix norm (fused post-combine).
     // next_attn_norm: fuse this layer's final post-combine with the next layer's attention pre-mix norm.
     void run_layer(int il, int pos0, int T, bool is_mtp_layer = false,
@@ -445,6 +449,13 @@ private:
     DeviceBuffer d_hc_xn_q8_;      // [kPrefillT, 256] BlockQ8_1
     DeviceBuffer d_hc_lo_inj_;     // [kPrefillT, 260] F32
     DeviceBuffer d_hc_lo_q8_;      // [kPrefillT, 8] BlockQ8_1 (for Q8_0 / Q5_K hc_up!)
+    DeviceBuffer d_hc_fin_[2];     // [kMaxT, 264] F32 fused HC mixer output (attn = 0, ffn = 1: ping-pong)
+    // Inject logits of the most recent HC mixer (old path: d_hc_lo_inj_ stride 260, fused path: d_hc_fin_ stride 264).
+    const float * hc_inj_ = nullptr;
+    int hc_inj_stride_ = 260;
+    // Fused path: post-combine res += branch_out * 2 sigmoid(inject) not applied yet (inject in this fin buffer);
+    // the next fused mixer applies it, every other consumer of d_res_hc_ must call hc_flush_pending() first.
+    const float * hc_pend_fin_ = nullptr;
     DeviceBuffer d_cur_f32_;       // [kPrefillT, 2048] F32
     DeviceBuffer d_cur_q8_;        // [kPrefillT, 64] BlockQ8_1
     DeviceBuffer d_branch_out_;    // [kPrefillT, 2048] F32
@@ -485,6 +496,13 @@ private:
     bool fuse_router_ = true;   // router logits + top-8 (QWEN4_FUSE bit 2)
     bool fuse_gate_ = true;     // shexp gate in MoE down (QWEN4_FUSE bit 4, needs bit 2)
     bool moe_dedup_ = false;    // QWEN4_MOE_DEDUP=1: expert-dedup gate/up kernel for T=2..4 (old default)
+    bool fuse_hc_ = true;       // 2-kernel HC mixer for T <= 4 (QWEN4_FUSE bit 8)
+    int  hc_fuse_tmax_ = kMaxT; // QWEN4_HC_TMAX: largest T that uses the fused HC mixer (diagnostics)
+    bool hc_defer_ = true;      // QWEN4_HC_DEFER=0: apply post-combines at once instead of in the next mixer
+    bool hc_fused_ok(const LayerWeights & L, int T) const {
+        return fuse_hc_ && T <= hc_fuse_tmax_ &&
+               L.hc_down_type == GgmlType::Q8_0 && L.hc_up_type == GgmlType::Q6_K;
+    }
     bool shexp_gate_fused(const LayerWeights & L, int T) const {
         return fuse_router_ && fuse_gate_ && L.moe_resident && L.moe_gate_type == GgmlType::IQ4_XS && T <= 4;
     }
