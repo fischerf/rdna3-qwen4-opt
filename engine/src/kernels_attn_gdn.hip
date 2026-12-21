@@ -30,6 +30,17 @@ __device__ __forceinline__ float warp_sum32(float v) {
     return v;
 }
 
+// IMRoPE position of rotary pair i (0..31) of KV slot `slot`. rope_tab (optional, [max_ctx] int4 = t, h, w, -) holds
+// the M-RoPE position of every slot: text tokens have t == h == w, image tokens t = start, h = start + row,
+// w = start + column (llama.cpp mtmd). Qwen4's interleaved sections [11, 11, 10] give pair i the component i % 3
+// (ggml_mrope_cache_init with is_imrope). Without a table the position is the slot itself (text only).
+__device__ __forceinline__ float rope_pos_of(const int4 * __restrict__ rope_tab, int slot, int i) {
+    if (rope_tab == nullptr) return (float)slot;
+    const int4 r = rope_tab[slot];
+    const int c = i % 3;
+    return (float)(c == 0 ? r.x : (c == 1 ? r.y : r.z));
+}
+
 __device__ __forceinline__ float warp_max32(float v) {
     v = fmaxf(v, __shfl_xor(v, 16, 32));
     v = fmaxf(v, __shfl_xor(v, 8, 32));
@@ -402,7 +413,8 @@ void kernel_qsa_q_prep(
     const float * __restrict__ q_norm_w, // [256]
     float * __restrict__ q_rot_out,      // [T, 16, 256]
     float * __restrict__ gate_out,       // [T, 16, 256]
-    int pos0_arg, const int32_t * __restrict__ d_pos0, float rope_base, float eps)
+    int pos0_arg, const int32_t * __restrict__ d_pos0, float rope_base, float eps,
+    const int4 * __restrict__ rope_tab)
 {
     __shared__ float s_w[8];
     __shared__ float s_q[256];
@@ -436,7 +448,7 @@ void kernel_qsa_q_prep(
     if (tid < 64) {
         const int i = tid & 31;
         const float freq = powf(rope_base, -(2.0f * (float)i) / 64.0f);
-        const float theta = (float)(pos0 + tok) * freq;
+        const float theta = rope_pos_of(rope_tab, pos0 + tok, i) * freq;
         float s_t, c_t;
         __sincosf(theta, &s_t, &c_t);
         const float x0 = s_q[i];
@@ -455,7 +467,8 @@ void kernel_qsa_kv_store(
     const float * __restrict__ k_norm_w, // [256]
     void * __restrict__ k_cache,
     void * __restrict__ v_cache,
-    int pos0_arg, const int32_t * __restrict__ d_pos0, int max_ctx, float rope_base, float eps)
+    int pos0_arg, const int32_t * __restrict__ d_pos0, int max_ctx, float rope_base, float eps,
+    const int4 * __restrict__ rope_tab)
 {
     __shared__ float s_w[8];
     __shared__ float s_k[256];
@@ -485,7 +498,7 @@ void kernel_qsa_kv_store(
     if (tid < 64) {
         const int i = tid & 31;
         const float freq = powf(rope_base, -(2.0f * (float)i) / 64.0f);
-        const float theta = (float)pos * freq;
+        const float theta = rope_pos_of(rope_tab, pos, i) * freq;
         float s_t, c_t;
         __sincosf(theta, &s_t, &c_t);
         const float x0 = s_k[i];
@@ -515,7 +528,8 @@ void kernel_qsa_indexer_kpool_update(
     const float * __restrict__ k_norm_w, // [128]
     uint16_t * __restrict__ k_raw_ring,  // [16, 128] FP16
     uint16_t * __restrict__ k_pooled,    // [max_ctx/4, 128] FP16
-    int pos0_arg, const int32_t * __restrict__ d_pos0, int T, float rope_base, float eps)
+    int pos0_arg, const int32_t * __restrict__ d_pos0, int T, float rope_base, float eps,
+    const int4 * __restrict__ rope_tab)
 {
     __shared__ float s_w[4];
     __shared__ float s_k[128];
@@ -555,7 +569,7 @@ void kernel_qsa_indexer_kpool_update(
             if (tid < 64) {
                 const int i = tid & 31;
                 const float freq = powf(rope_base, -(2.0f * (float)i) / 64.0f);
-                const float theta = (float)p0 * freq;
+                const float theta = rope_pos_of(rope_tab, p0, i) * freq;   // the pool's first member (llama.cpp)
                 float s_t, c_t;
                 __sincosf(theta, &s_t, &c_t);
                 const float x0 = s_k[i];
@@ -573,7 +587,8 @@ void kernel_qsa_indexer_q_prep(
     const float * __restrict__ q_in,
     const float * __restrict__ q_norm_w,
     float * __restrict__ q_rot_out,
-    int pos0_arg, const int32_t * __restrict__ d_pos0, int top_k_blocks, float rope_base, float eps)
+    int pos0_arg, const int32_t * __restrict__ d_pos0, int top_k_blocks, float rope_base, float eps,
+    const int4 * __restrict__ rope_tab)
 {
     __shared__ float s_w[4];
     __shared__ float s_q[128];
@@ -604,7 +619,7 @@ void kernel_qsa_indexer_q_prep(
     if (tid < 64) {
         const int i = tid & 31;
         const float freq = powf(rope_base, -(2.0f * (float)i) / 64.0f);
-        const float theta = (float)(pos0 + tok) * freq;
+        const float theta = rope_pos_of(rope_tab, pos0 + tok, i) * freq;
         float s_t, c_t;
         __sincosf(theta, &s_t, &c_t);
         const float x0 = s_q[i];
@@ -1181,16 +1196,17 @@ void launch_qsa_qkv_prep_store(
     float * q_rot_out, float * gate_out,
     void * k_cache, void * v_cache, KvQuantType kv_type,
     int pos0, int T, int max_ctx, float rope_base, float eps, hipStream_t stream,
-    const int32_t * d_pos0)
+    const int32_t * d_pos0, const int32_t * rope_tab)
 {
+    const int4 * rt = reinterpret_cast<const int4 *>(rope_tab);
     hipLaunchKernelGGL(kernel_qsa_q_prep, dim3(16, T), dim3(256), 0, stream,
-                       q_full, q_norm_w, q_rot_out, gate_out, pos0, d_pos0, rope_base, eps);
+                       q_full, q_norm_w, q_rot_out, gate_out, pos0, d_pos0, rope_base, eps, rt);
     if (kv_type == KvQuantType::Q4_0) {
         hipLaunchKernelGGL((kernel_qsa_kv_store<true>), dim3(2, T), dim3(256), 0, stream,
-                           k_in, v_in, k_norm_w, k_cache, v_cache, pos0, d_pos0, max_ctx, rope_base, eps);
+                           k_in, v_in, k_norm_w, k_cache, v_cache, pos0, d_pos0, max_ctx, rope_base, eps, rt);
     } else {
         hipLaunchKernelGGL((kernel_qsa_kv_store<false>), dim3(2, T), dim3(256), 0, stream,
-                           k_in, v_in, k_norm_w, k_cache, v_cache, pos0, d_pos0, max_ctx, rope_base, eps);
+                           k_in, v_in, k_norm_w, k_cache, v_cache, pos0, d_pos0, max_ctx, rope_base, eps, rt);
     }
 }
 
@@ -1200,12 +1216,13 @@ void launch_qsa_indexer_update_and_select(
     uint16_t * k_raw_ring, uint16_t * k_pooled,
     float * scores_buf, int32_t * sel_blocks,
     int pos0, int T, int top_k_blocks, float rope_base, float eps, hipStream_t stream,
-    const int32_t * d_pos0, int max_ctx_for_graph)
+    const int32_t * d_pos0, int max_ctx_for_graph, const int32_t * rope_tab)
 {
     g_scratch.ensure();
+    const int4 * rt = reinterpret_cast<const int4 *>(rope_tab);
 
     hipLaunchKernelGGL(kernel_qsa_indexer_kpool_update, dim3(1), dim3(128), 0, stream,
-                       k_raw_in, k_norm_w, k_raw_ring, k_pooled, pos0, d_pos0, T, rope_base, eps);
+                       k_raw_in, k_norm_w, k_raw_ring, k_pooled, pos0, d_pos0, T, rope_base, eps, rt);
 
     const int n_pool_ref = (d_pos0 != nullptr && max_ctx_for_graph > 0)
         ? (max_ctx_for_graph >> 2)
@@ -1219,7 +1236,7 @@ void launch_qsa_indexer_update_and_select(
     if (d_pos0 != nullptr || n_pool_ref > top_k_blocks) {
         uint16_t * scores_fp16 = reinterpret_cast<uint16_t *>(scores_buf);
         hipLaunchKernelGGL(kernel_qsa_indexer_q_prep, dim3(4, T), dim3(128), 0, stream,
-                           q_in, q_norm_w, g_scratch.idx_q_rot.as<float>(), pos0, d_pos0, top_k_blocks, rope_base, eps);
+                           q_in, q_norm_w, g_scratch.idx_q_rot.as<float>(), pos0, d_pos0, top_k_blocks, rope_base, eps, rt);
         hipLaunchKernelGGL(kernel_qsa_indexer_score_fp16, dim3(168, T), dim3(256), 0, stream,
                            g_scratch.idx_q_rot.as<float>(), k_pooled, scores_fp16, pos0, d_pos0, score_stride, top_k_blocks);
 

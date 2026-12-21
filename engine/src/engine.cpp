@@ -553,6 +553,23 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     d_pos0_mtp_.alloc(sizeof(int32_t));
     d_prefill_h_prev_.alloc(8192 * sizeof(float));
 
+    // Images: M-RoPE position table (see write_rope_tab). The RoPE kernels hard-code Qwen4's interleaved sections.
+    image_token_id_ = gguf_.ple().image_token_id != 0 ? (int32_t)gguf_.ple().image_token_id : -1;
+    if (opts_.enable_images) {
+        const auto & rs = cfg.rope_sections;
+        if (image_token_id_ < 0 || rs[0] != 11 || rs[1] != 11 || rs[2] != 10 || rs[3] != 0) {
+            std::printf("[Qwen4Engine] images disabled: the GGUF has no image token or other M-RoPE sections "
+                        "(%u, %u, %u, %u)\n", rs[0], rs[1], rs[2], rs[3]);
+        } else {
+            d_rope_tab_.alloc((size_t)opts_.max_ctx * 4 * sizeof(int32_t));
+            rope_delta_ = 0;
+            rope_tab_dirty_ = 0;           // uninitialised: write_rope_tab(0, {}) fills the identity
+            write_rope_tab(0, {});
+            std::printf("[Qwen4Engine] images enabled: M-RoPE position table %.1f MiB, image token %d\n",
+                        d_rope_tab_.bytes / 1048576.0, image_token_id_);
+        }
+    }
+
     const size_t kv_blk_sz = (opts_.kv_type == KvQuantType::Q4_0) ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
     const size_t kv_layer_bytes = (size_t)2 * opts_.max_ctx * 8 * kv_blk_sz;
     const size_t pool_layer_bytes = (size_t)(opts_.max_ctx / 4) * 128 * sizeof(uint16_t);
@@ -819,7 +836,37 @@ void Qwen4Engine::reset_kv_and_state() {
     for (auto & q : qsa_caches_) {
         if (q.k_raw_ring.ptr) HIP_CHECK(hipMemsetAsync(q.k_raw_ring.ptr, 0, q.k_raw_ring.bytes, stream_));
     }
+    hist_img_start_.clear();
+    hist_img_hash_.clear();
+    if (d_rope_tab_.ptr && (rope_delta_ != 0 || rope_tab_dirty_ != INT32_MAX)) {
+        rope_delta_ = 0;
+        write_rope_tab(std::min(rope_tab_dirty_, opts_.max_ctx), {});   // back to the identity (text only)
+    }
     HIP_CHECK(hipStreamSynchronize(stream_));
+}
+
+void Qwen4Engine::write_rope_tab(int from, const std::vector<int32_t> & explicit_pos) {
+    if (!d_rope_tab_.ptr) throw std::runtime_error("write_rope_tab: images are not enabled");
+    const int n_exp = (int)(explicit_pos.size() / 3);
+    if (from < 0 || from + n_exp > opts_.max_ctx) throw std::runtime_error("write_rope_tab: slot range");
+    if (from >= opts_.max_ctx) return;
+    std::vector<int32_t> tab((size_t)(opts_.max_ctx - from) * 4);
+    for (int i = 0; i < n_exp; ++i) {
+        tab[(size_t)i * 4 + 0] = explicit_pos[(size_t)i * 3 + 0];
+        tab[(size_t)i * 4 + 1] = explicit_pos[(size_t)i * 3 + 1];
+        tab[(size_t)i * 4 + 2] = explicit_pos[(size_t)i * 3 + 2];
+    }
+    for (int s = from + n_exp; s < opts_.max_ctx; ++s) {
+        const int32_t p = s - rope_delta_;
+        int32_t * e = &tab[(size_t)(s - from) * 4];
+        e[0] = e[1] = e[2] = p;
+    }
+    // The kernels of earlier calls may still read the table: write it in stream order.
+    HIP_CHECK(hipMemcpyAsync(d_rope_tab_.as<int32_t>() + (size_t)from * 4, tab.data(), tab.size() * sizeof(int32_t),
+                             hipMemcpyHostToDevice, stream_));
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    rope_tab_dirty_ = (n_exp > 0 || rope_delta_ != 0) ? std::min(rope_tab_dirty_, from)
+                                                      : (from <= rope_tab_dirty_ ? INT32_MAX : rope_tab_dirty_);
 }
 
 void Qwen4Engine::set_synthetic_context_len(int ctx_len) {
@@ -1360,7 +1407,7 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
                 qc.k_raw_ring.as<uint16_t>(), qc.k_pooled.as<uint16_t>(),
                 d_idx_scores_.as<float>(), d_idx_sel_.as<int32_t>(),
                 pos0, T, top_k_blocks, cfg.rope_freq_base, cfg.rms_norm_eps, stream_,
-                d_pos0, d_pos0 ? opts_.max_ctx : 0);
+                d_pos0, d_pos0 ? opts_.max_ctx : 0, d_rope_tab_.as<int32_t>());
             kp_mark("qsa.indexer");
         } else {
             for (int sub = 0; sub < T; sub += kIdxBatch) {
@@ -1373,7 +1420,7 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
                     d_idx_scores_.as<float>(),
                     d_idx_sel_.as<int32_t>() + (size_t)sub * top_k_blocks,
                     pos0 + sub, st, top_k_blocks, cfg.rope_freq_base, cfg.rms_norm_eps, stream_,
-                    nullptr, 0);
+                    nullptr, 0, d_rope_tab_.as<int32_t>());
                 kp_mark("qsa.indexer");
             }
         }
@@ -1390,7 +1437,7 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
             L.attn_q_norm.as<float>(), L.attn_k_norm.as<float>(),
             ptr_q_rot(), ptr_q_gate(),
             qc.k_cache.ptr, qc.v_cache.ptr, opts_.kv_type,
-            pos0, T, opts_.max_ctx, cfg.rope_freq_base, cfg.rms_norm_eps, stream_, d_pos0);
+            pos0, T, opts_.max_ctx, cfg.rope_freq_base, cfg.rms_norm_eps, stream_, d_pos0, d_rope_tab_.as<int32_t>());
         kp_mark("qsa.qkv_prep");
 
         launch_qsa_sparse_flash_attn_gate_q8(
@@ -1586,7 +1633,7 @@ void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
 // ============================================================================
 
 void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logits, bool logits_last_only,
-                                const int32_t * d_tokens) {
+                                const int32_t * d_tokens, const float * const * emb_rows) {
     if (T < 1 || T > kPrefillT) throw std::runtime_error("forward_trunk: T out of range");
     const auto & cfg = gguf_.config();
     const int n_trunk = (int)cfg.n_layer_main();
@@ -1602,7 +1649,7 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
 
-    const bool dev_inputs = d_tokens != nullptr && T <= kMaxT && gpu_decode_inputs();
+    const bool dev_inputs = d_tokens != nullptr && T <= kMaxT && gpu_decode_inputs() && emb_rows == nullptr;
     double t_c0 = profile_enabled_ ? now_ms() : 0.0;
     if (dev_inputs) {
         // Tokens are on the device (e.g. MTP drafts): token_embd rows and PLE rows are gathered on the GPU, only
@@ -1629,6 +1676,11 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
     // 1. CPU embedding & PLE gather into pinned memory -> race-free H2D
     HIP_CHECK(hipStreamSynchronize(stream_));
     gather_token_embd_cpu(tokens, T, h_emb_pin_.as<float>());
+    if (emb_rows) {
+        for (int t = 0; t < T; ++t) {
+            if (emb_rows[t]) std::memcpy(h_emb_pin_.as<float>() + (size_t)t * H, emb_rows[t], (size_t)H * sizeof(float));
+        }
+    }
     gather_ple_embd_cpu(tokens, T, pos0, h_ple_pin_.as<float>());
 
     kp_begin("trunk T=" + std::to_string(T));
@@ -1857,7 +1909,7 @@ void Qwen4Engine::prefill_mtp_chunk(int pos0, int chunk) {
                              8192 * sizeof(float), hipMemcpyDeviceToDevice, stream_));
 }
 
-void Qwen4Engine::prefill_range(const int32_t * tokens, int N) {
+void Qwen4Engine::prefill_range(const int32_t * tokens, int N, const float * const * emb_rows) {
     const auto & cfg = gguf_.config();
     const bool has_mtp = (layers_.size() > cfg.n_layer_main());
     const bool can_bulk = (stats_.n_resident_moe_layers == (int)cfg.n_layer_main()) || (moe_cache_.n_slots >= 512);
@@ -1868,7 +1920,8 @@ void Qwen4Engine::prefill_range(const int32_t * tokens, int N) {
         const int chunk = std::min(max_chunk, N - off);
         const bool is_last = (off + chunk == N);
         const int pos0 = pos_;
-        forward_trunk(tokens + off, chunk, is_last, /*logits_last_only=*/true);
+        forward_trunk(tokens + off, chunk, is_last, /*logits_last_only=*/true, nullptr,
+                      emb_rows ? emb_rows + off : nullptr);
 
         // Keep blk.40 MTP KV cache warm with the FULL prompt history in ONE batched GPU pass!
         if (has_mtp) {
@@ -2363,7 +2416,7 @@ void Qwen4Engine::update_draft_extra(const std::vector<int32_t> & prompt) {
     std::vector<int32_t> seen;
     for (size_t i = 0; i < prompt.size(); ++i) {
         const int32_t t = prompt[i];
-        if (t < dv || t >= V) continue;
+        if (t < dv || t >= V || t == image_token_id_) continue;   // image placeholders are never generated
         if (draft_extra_cnt_[t]++ == 0) seen.push_back(t);
         draft_extra_last_[t] = (uint32_t)i;
     }
@@ -2396,7 +2449,8 @@ GenerateResult Qwen4Engine::generate_stream(
     const SamplingParams & sp,
     const std::vector<int32_t> & stop_tokens,
     const std::function<bool(int32_t)> & on_token,
-    const std::atomic<bool> * cancel_flag)
+    const std::atomic<bool> * cancel_flag,
+    const std::vector<PromptImage> * images)
 {
     GenerateResult res;
     if (prompt_tokens.empty()) return res;
@@ -2411,6 +2465,38 @@ GenerateResult Qwen4Engine::generate_stream(
     if ((int)prompt_tokens.size() >= opts_.max_ctx - 8) {
         throw std::runtime_error("Prompt length exceeds engine max_ctx");
     }
+
+    // Images: run k of image placeholder tokens in the prompt <-> (*images)[k].
+    struct ImgRun { int start, n; };
+    std::vector<ImgRun> img_runs;
+    if (image_token_id_ >= 0) {
+        const int P0 = (int)prompt_tokens.size();
+        for (int i = 0; i < P0;) {
+            if (prompt_tokens[i] != image_token_id_) { ++i; continue; }
+            int j = i;
+            while (j < P0 && prompt_tokens[j] == image_token_id_) ++j;
+            img_runs.push_back({i, j - i});
+            i = j;
+        }
+    }
+    const size_t n_img_given = images ? images->size() : 0;
+    if (!img_runs.empty() || n_img_given > 0) {
+        if (!d_rope_tab_.ptr) throw std::runtime_error("image input is not enabled in this server (no vision projector)");
+        if (img_runs.size() != n_img_given) {
+            throw std::runtime_error("prompt has " + std::to_string(img_runs.size()) + " image token runs but " +
+                                     std::to_string(n_img_given) + " images");
+        }
+        for (size_t k = 0; k < img_runs.size(); ++k) {
+            const auto & im = (*images)[k];
+            if (im.nx <= 0 || im.ny <= 0 || im.nx * im.ny != img_runs[k].n || !im.embed) {
+                throw std::runtime_error("image " + std::to_string(k) + ": " + std::to_string(img_runs[k].n) +
+                                         " placeholder tokens do not match its grid " + std::to_string(im.nx) + "x" +
+                                         std::to_string(im.ny));
+            }
+        }
+    }
+    res.n_images = (int)img_runs.size();
+
     if (has_mtp && n_draft > 0) update_draft_extra(prompt_tokens);
 
     auto is_stop = [&](int32_t id) {
@@ -2512,16 +2598,79 @@ GenerateResult Qwen4Engine::generate_stream(
         const int lim = std::min(pos_, P);
         while (n_common < lim && token_history_[n_common] == prompt_tokens[n_common]) ++n_common;
     }
+    // The placeholder tokens of all images are equal: the cached prefix ends at the first image that differs.
+    for (size_t k = 0; k < hist_img_start_.size(); ++k) {
+        const int s = hist_img_start_[k];
+        if (s >= n_common) break;
+        const bool same = k < img_runs.size() && img_runs[k].start == s && (*images)[k].hash == hist_img_hash_[k];
+        if (!same) { n_common = s; break; }
+    }
     res.n_cached_before = (pos_ == (int)token_history_.size()) ? pos_ : 0;
     res.n_prompt_common = n_common;
     if (pos_ > 0 && pos_ == (int)token_history_.size() && P > pos_ && n_common == pos_) n_reused = pos_;
+
+    // Encode the images that are not in the KV cache (vision encoder, before the prefill timer).
+    size_t k_new = 0;
+    while (k_new < img_runs.size() && img_runs[k_new].start < n_reused) ++k_new;
+    const int H_emb = (int)cfg.n_embd;
+    std::vector<std::vector<float>> img_rows(img_runs.size() - k_new);
+    if (k_new < img_runs.size()) {
+        const auto ti0 = std::chrono::steady_clock::now();
+        for (size_t k = k_new; k < img_runs.size(); ++k) {
+            auto & rows = img_rows[k - k_new];
+            (*images)[k].embed(rows);
+            if (rows.size() != (size_t)img_runs[k].n * H_emb) {
+                throw std::runtime_error("image " + std::to_string(k) + ": the encoder returned " +
+                                         std::to_string(rows.size()) + " floats, expected " +
+                                         std::to_string((size_t)img_runs[k].n * H_emb));
+            }
+        }
+        res.n_images_encoded = (int)(img_runs.size() - k_new);
+        res.image_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+    }
 
     auto tp0 = std::chrono::steady_clock::now();
     if (n_reused == 0) {
         reset_kv_and_state();
     }
     const int n_to_prefill = P - n_reused;
-    prefill_range(prompt_tokens.data() + n_reused, n_to_prefill);
+    std::vector<const float *> row_ptrs;
+    if (k_new < img_runs.size()) {
+        // M-RoPE positions from the first new image on (prompt index == KV slot): text t = h = w = r, image token
+        // (row, col) of an nx x ny grid (r, r + row, r + col), then r += max(nx, ny) (llama.cpp mtmd / Qwen3-VL).
+        row_ptrs.assign((size_t)n_to_prefill, nullptr);
+        const int first = img_runs[k_new].start;
+        std::vector<int32_t> pos3;
+        pos3.reserve((size_t)(P - first) * 3);
+        int r = first - rope_delta_;
+        size_t k = k_new;
+        for (int i = first; i < P;) {
+            if (k < img_runs.size() && i == img_runs[k].start) {
+                const auto & im = (*images)[k];
+                const float * rows = img_rows[k - k_new].data();
+                for (int t = 0; t < img_runs[k].n; ++t) {
+                    pos3.push_back(r);
+                    pos3.push_back(r + t / im.nx);
+                    pos3.push_back(r + t % im.nx);
+                    row_ptrs[(size_t)(i + t - n_reused)] = rows + (size_t)t * H_emb;
+                }
+                r += std::max(im.nx, im.ny);
+                i += img_runs[k].n;
+                ++k;
+            } else {
+                pos3.push_back(r); pos3.push_back(r); pos3.push_back(r);
+                ++r;
+                ++i;
+            }
+        }
+        rope_delta_ = P - r;    // slot P continues at position r
+        write_rope_tab(first, pos3);
+    }
+    prefill_range(prompt_tokens.data() + n_reused, n_to_prefill, row_ptrs.empty() ? nullptr : row_ptrs.data());
+    for (size_t k = k_new; k < img_runs.size(); ++k) {
+        hist_img_start_.push_back(img_runs[k].start);
+        hist_img_hash_.push_back((*images)[k].hash);
+    }
     auto tp1 = std::chrono::steady_clock::now();
 
     res.n_prompt_total  = P;

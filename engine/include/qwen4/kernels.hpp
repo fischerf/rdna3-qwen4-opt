@@ -226,23 +226,26 @@ void launch_gdn_delta_step_norm_gate(
 // QSA Step 1: Split Q_full[T, 16*512] -> Q_rot[T, 16, 256] (RMSNorm+IMRoPE) & gate[T, 4096];
 //             RMSNorm+IMRoPE on K[T, 2, 256]; quantize K & V into KV cache at pos[t] = pos0 + t!
 //             If d_pos0 != nullptr, reads pos0 from GPU memory (100% hipGraph-capturable!).
+//             rope_tab (optional, device [max_ctx][4] int32 = t, h, w, unused): M-RoPE position of every KV slot
+//             (images); nullptr = the slot is the position (text only, as before).
 void launch_qsa_qkv_prep_store(
     const float * q_full, const float * k_in, const float * v_in,
     const float * q_norm_w, const float * k_norm_w,
     float * q_rot_out, float * gate_out,
     void * k_cache, void * v_cache, KvQuantType kv_type,
     int pos0, int T, int max_ctx, float rope_base, float eps, hipStream_t stream,
-    const int32_t * d_pos0 = nullptr);
+    const int32_t * d_pos0 = nullptr, const int32_t * rope_tab = nullptr);
 
 // QSA Step 2: Lightning Indexer (block-4 k-pool + top-512 block selection)
 //   If d_pos0 != nullptr, reads pos0 from GPU memory & uses static max_ctx grid (hipGraph-capturable!).
+//   rope_tab: as in launch_qsa_qkv_prep_store (a pooled key is rotated to its first member's position).
 void launch_qsa_indexer_update_and_select(
     const float * k_raw_in, const float * q_in,
     const float * k_norm_w, const float * q_norm_w,
     uint16_t * k_raw_ring, uint16_t * k_pooled,
     float * scores_buf, int32_t * sel_blocks,
     int pos0, int T, int top_k_blocks, float rope_base, float eps, hipStream_t stream,
-    const int32_t * d_pos0 = nullptr, int max_ctx_for_graph = 0);
+    const int32_t * d_pos0 = nullptr, int max_ctx_for_graph = 0, const int32_t * rope_tab = nullptr);
 
 // QSA Step 3: TRUE SPARSE BLOCK-GATHER Flash Attention + Sigmoid(gate) -> BlockQ8_1[T, 128]!
 void launch_qsa_sparse_flash_attn_gate_q8(

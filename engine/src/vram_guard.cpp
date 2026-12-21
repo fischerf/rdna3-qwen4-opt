@@ -186,4 +186,12 @@ size_t VramGuard::safe_budget_bytes(size_t margin_mib, int hip_device) {
     return (free_mib - effective_margin) * 1024ULL * 1024ULL;
 }
 
+std::string VramGuard::pci_bus_id(int hip_device) {
+    char buf[64] = {};
+    if (hipDeviceGetPCIBusId(buf, (int)sizeof(buf), hip_device) != hipSuccess) return {};
+    std::string s(buf);
+    for (auto & c : s) c = (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    return s;   // "0000:03:00.0"
+}
+
 } // namespace qwen4

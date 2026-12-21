@@ -392,6 +392,128 @@ int main() {
                     cos_ple, us_ple, ok ? "PASS" : "FAIL");
     }
 
+    // ------------------------------------------------------------------------
+    // Test 4: M-RoPE position table (images). Identity table == no table bit for bit (text path unchanged);
+    // image positions (t, t + row, t + col) against a CPU IMRoPE reference (pair i takes component i % 3).
+    // ------------------------------------------------------------------------
+    {
+        const int T = 8, pos0 = 100, max_ctx = 1024, nx = 4;
+        const float eps = 1e-6f, rope_base = 1e7f;
+        auto h_q_full = rand_vec(T * 16 * 512);
+        auto h_k_in   = rand_vec(T * 2 * 256);
+        auto h_v_in   = rand_vec(T * 2 * 256);
+        auto h_qn     = rand_vec(256); for (auto & x : h_qn) x += 1.0f;
+        auto h_kn     = rand_vec(256); for (auto & x : h_kn) x += 1.0f;
+        auto h_ik_raw = rand_vec(T * 128);
+        auto h_iq     = rand_vec(T * 4 * 128);
+        auto h_ikn    = rand_vec(128); for (auto & x : h_ikn) x += 1.0f;
+        auto h_iqn    = rand_vec(128); for (auto & x : h_iqn) x += 1.0f;
+
+        std::vector<int32_t> tab_id((size_t)max_ctx * 4, 0), tab_img;
+        for (int s = 0; s < max_ctx; ++s) tab_id[s * 4 + 0] = tab_id[s * 4 + 1] = tab_id[s * 4 + 2] = s;
+        tab_img = tab_id;
+        for (int t = 0; t < T; ++t) {               // an image of nx x 2 tokens at slots pos0 .. pos0 + T - 1
+            tab_img[(pos0 + t) * 4 + 0] = pos0;
+            tab_img[(pos0 + t) * 4 + 1] = pos0 + t / nx;
+            tab_img[(pos0 + t) * 4 + 2] = pos0 + t % nx;
+        }
+
+        const size_t kv_bytes = (size_t)2 * max_ctx * 8 * sizeof(qwen4::BlockQ8_0);
+        qwen4::DeviceBuffer d_k_cache(kv_bytes), d_v_cache(kv_bytes), d_k_ring(16 * 128 * 2),
+            d_k_pool((size_t)(max_ctx / 4) * 128 * 2), d_scores((size_t)64 * (max_ctx / 4 + 64) * 4), d_sel((size_t)T * 512 * 4);
+        qwen4::DeviceBuffer d_qfull(h_q_full.size() * 4), d_kin(h_k_in.size() * 4), d_vin(h_v_in.size() * 4);
+        qwen4::DeviceBuffer d_qn(256 * 4), d_kn(256 * 4), d_qrot((size_t)T * 16 * 256 * 4), d_gate((size_t)T * 16 * 256 * 4);
+        qwen4::DeviceBuffer d_ikraw(h_ik_raw.size() * 4), d_iq(h_iq.size() * 4), d_ikn(128 * 4), d_iqn(128 * 4);
+        qwen4::DeviceBuffer d_tab(tab_id.size() * 4);
+        HIP_CHECK(hipMemcpy(d_qfull.ptr, h_q_full.data(), d_qfull.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kin.ptr, h_k_in.data(), d_kin.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_vin.ptr, h_v_in.data(), d_vin.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_qn.ptr, h_qn.data(), d_qn.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kn.ptr, h_kn.data(), d_kn.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_ikraw.ptr, h_ik_raw.data(), d_ikraw.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_iq.ptr, h_iq.data(), d_iq.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_ikn.ptr, h_ikn.data(), d_ikn.bytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_iqn.ptr, h_iqn.data(), d_iqn.bytes, hipMemcpyHostToDevice));
+
+        struct Out { std::vector<float> qrot; std::vector<uint8_t> kc; std::vector<uint16_t> kpool; };
+        auto run = [&](const std::vector<int32_t> * tab) {
+            const int32_t * dt = nullptr;
+            if (tab) {
+                HIP_CHECK(hipMemcpy(d_tab.ptr, tab->data(), d_tab.bytes, hipMemcpyHostToDevice));
+                dt = d_tab.as<int32_t>();
+            }
+            HIP_CHECK(hipMemset(d_k_cache.ptr, 0, kv_bytes));
+            HIP_CHECK(hipMemset(d_k_ring.ptr, 0, d_k_ring.bytes));
+            HIP_CHECK(hipMemset(d_k_pool.ptr, 0, d_k_pool.bytes));
+            qwen4::launch_qsa_indexer_update_and_select(
+                d_ikraw.as<float>(), d_iq.as<float>(), d_ikn.as<float>(), d_iqn.as<float>(),
+                d_k_ring.as<uint16_t>(), d_k_pool.as<uint16_t>(), d_scores.as<float>(), d_sel.as<int32_t>(),
+                pos0, T, 512, rope_base, eps, stream, nullptr, 0, dt);
+            qwen4::launch_qsa_qkv_prep_store(
+                d_qfull.as<float>(), d_kin.as<float>(), d_vin.as<float>(), d_qn.as<float>(), d_kn.as<float>(),
+                d_qrot.as<float>(), d_gate.as<float>(), d_k_cache.ptr, d_v_cache.ptr, qwen4::KvQuantType::Q8_0,
+                pos0, T, max_ctx, rope_base, eps, stream, nullptr, dt);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            Out o;
+            o.qrot.resize((size_t)T * 16 * 256);
+            o.kc.resize(kv_bytes);
+            o.kpool.resize((size_t)(pos0 + T) / 4 * 128);
+            HIP_CHECK(hipMemcpy(o.qrot.data(), d_qrot.ptr, o.qrot.size() * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(o.kc.data(), d_k_cache.ptr, kv_bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(o.kpool.data(), d_k_pool.ptr, o.kpool.size() * 2, hipMemcpyDeviceToHost));
+            return o;
+        };
+        const Out o_null = run(nullptr), o_id = run(&tab_id), o_img = run(&tab_img);
+        const bool same = o_null.qrot == o_id.qrot && o_null.kc == o_id.kc && o_null.kpool == o_id.kpool;
+        const bool moved = o_img.qrot != o_id.qrot;
+
+        // CPU reference for the attention Q (RMSNorm + IMRoPE) and the two pooled indexer keys (slots 100..103, 104..107)
+        auto rope_ref = [&](float * x, const int32_t * p3) {           // x: 64 rotary dims (pairs i, i + 32)
+            for (int i = 0; i < 32; ++i) {
+                const double th = (double)p3[i % 3] * std::pow((double)rope_base, -2.0 * i / 64.0);
+                const double c = std::cos(th), s = std::sin(th), x0 = x[i], x1 = x[i + 32];
+                x[i] = (float)(x0 * c - x1 * s);
+                x[i + 32] = (float)(x0 * s + x1 * c);
+            }
+        };
+        double max_err_q = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < 16; ++h) {
+                const float * src = h_q_full.data() + ((size_t)t * 16 + h) * 512;
+                double ss = 0; for (int i = 0; i < 256; ++i) ss += (double)src[i] * src[i];
+                const float r = 1.0f / std::sqrt((float)(ss / 256.0) + eps);
+                float ref[256];
+                for (int i = 0; i < 256; ++i) ref[i] = src[i] * r * h_qn[i];
+                rope_ref(ref, &tab_img[(size_t)(pos0 + t) * 4]);
+                for (int i = 0; i < 256; ++i) {
+                    max_err_q = std::max(max_err_q, (double)std::fabs(ref[i] - o_img.qrot[((size_t)t * 16 + h) * 256 + i]));
+                }
+            }
+        }
+        double max_err_k = 0.0;
+        for (int b = pos0 / 4; b < (pos0 + T) / 4; ++b) {
+            const int p0 = b * 4;
+            float mean[128];
+            double ss = 0;
+            for (int i = 0; i < 128; ++i) {
+                float m = 0;
+                for (int j = 0; j < 4; ++j) m += fp16_to_f32_cpu(f32_to_fp16_cpu(h_ik_raw[(size_t)(p0 + j - pos0) * 128 + i]));
+                mean[i] = 0.25f * m;
+                ss += (double)mean[i] * mean[i];
+            }
+            const float r = 1.0f / std::sqrt((float)(ss / 128.0) + eps);
+            for (int i = 0; i < 128; ++i) mean[i] = mean[i] * r * h_ikn[i];
+            rope_ref(mean, &tab_img[(size_t)p0 * 4]);
+            for (int i = 0; i < 128; ++i) {
+                max_err_k = std::max(max_err_k, (double)std::fabs(mean[i] - fp16_to_f32_cpu(o_img.kpool[(size_t)b * 128 + i])));
+            }
+        }
+        const bool ok = same && moved && max_err_q < 2e-3 && max_err_k < 1e-2;
+        if (!ok) all_ok = false;
+        std::printf("M-RoPE table (images)              | id==null %s, img q err=%.2e kpool err=%.2e | %s\n",
+                    same ? "yes" : "NO", max_err_q, max_err_k, ok ? "PASS" : "FAIL");
+    }
+
     HIP_CHECK(hipStreamDestroy(stream));
     std::printf("\nALL ATTN/GDN/PLE TESTS: %s\n", all_ok ? "100% PASS" : "FAILED");
     return all_ok ? 0 : 1;

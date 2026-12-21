@@ -44,6 +44,8 @@ public:
     static VramStatus query(int hip_device = 0);
     // WDDM budget / usage of this process on the adapter of `hip_device` (cheap; safe to call per /metrics poll).
     static WddmMemory query_wddm(int hip_device = 0);
+    // PCI bus id of a HIP device, lower case "domain:bus:device.function" (empty if unknown).
+    static std::string pci_bus_id(int hip_device = 0);
     static void assert_safe_idle(int hip_device = 0);
     // Returns maximum safe allocation budget in bytes (always leaves >= margin_mib free).
     static size_t safe_budget_bytes(size_t margin_mib = kMinDisplayMarginMiB, int hip_device = 0);

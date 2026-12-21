@@ -91,6 +91,7 @@ measurements: [fischerf/qwen4-hip-engine](https://github.com/fischerf/qwen4-hip-
 - **Zero-dependency GGUF BPE Tokenizer**: 100% token-for-token parity with `llama-tokenize` (`qwen4` pre-tokenizer, `ignore_merges=true`, anti-injection control-token isolation, streaming UTF-8 multi-byte buffer).
 - **Lossless Greedy & Stochastic MTP Sampling**: GPU `launch_logit_candidates_f32` fast filter (`~18 µs`) + exact Leviathan speculative rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`, `seed`), unlimited default output up to `max_ctx`.
 - **Qwen4 Thinking Mode**: Splits `<think>...</think>` into `reasoning_content` + `content` (toggleable via `--reasoning on|off`, `reasoning_effort`, or `chat_template_kwargs.enable_thinking`), plus multi-turn prefix KV reuse and live `VramGuard`.
+- **Image input** (`windows-port`): `--mmproj <mmproj-F16.gguf>` + `--vision-lib <llama.cpp release folder>` loads llama.cpp's `mtmd` vision encoder at runtime (`apps/vision_mtmd.cpp`; headers of release b13502 in `third_party/llama.cpp/`, MIT). `--vision-device cpu|gpu`: CPU (no VRAM) or Vulkan on the engine's GPU when the VRAM left after loading holds it (else the CPU). Base64 `image_url` content parts; image tokens get Qwen's interleaved M-RoPE positions (t, row, column) through a per-slot position table (`d_rope_tab_`, identity for text = unchanged output), PLE uses `<|image_pad|>`, embeddings and KV reuse are keyed by image content. Test: `test_vision`.
 
 ## Patch Series (Base: `llama.cpp` `e339c7d3`)
 

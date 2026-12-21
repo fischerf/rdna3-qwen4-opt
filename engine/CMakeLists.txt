@@ -88,14 +88,26 @@ target_compile_options(qwen4_hip_bench PRIVATE -O3 -Wall -Wextra -Wno-unused-par
 
 add_executable(qwen4_hip_server
     apps/qwen4_hip_server.cpp
+    apps/vision_mtmd.cpp
     third_party/httplib.cpp
 )
-target_include_directories(qwen4_hip_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+# third_party/llama.cpp: llama.cpp public headers (declarations only; mtmd/llama/ggml are loaded at runtime)
+target_include_directories(qwen4_hip_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+                                                    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 target_link_libraries(qwen4_hip_server PRIVATE qwen4_engine Threads::Threads)
 if(WIN32)
     target_link_libraries(qwen4_hip_server PRIVATE ws2_32)
+else()
+    target_link_libraries(qwen4_hip_server PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(qwen4_hip_server PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+
+# Vision encoder (llama.cpp mtmd on the CPU, loaded at runtime): no GPU needed
+add_executable(test_vision tests/test_vision.cpp apps/vision_mtmd.cpp)
+target_include_directories(test_vision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apps ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
+if(NOT WIN32)
+    target_link_libraries(test_vision PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE qwen4_core)

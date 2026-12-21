@@ -28,6 +28,21 @@ struct EngineOptions {
     int         draft_extra      = 1024;
     size_t      vram_margin_mib  = 1792;  // Keep >= 1.75 GiB free for GNOME Wayland
     int         force_resident_moe = -1;  // -1 = auto from VramGuard; >=0 = override
+    // Image input (vision): allocates the M-RoPE position table ([max_ctx] x 16 bytes VRAM) that image tokens need.
+    // Without it generate_stream() rejects prompts with images; text-only results are identical either way.
+    bool        enable_images    = false;
+};
+
+// One image of a prompt. Its tokens are a run of nx * ny image placeholder tokens (<|image_pad|>, the GGUF's
+// qwen4exp.ple.image_token_id) in the prompt, normally between <|vision_start|> and <|vision_end|>; the i-th run of
+// placeholders belongs to images[i]. The embeddings come from the vision encoder (llama.cpp mtmd, qwen3vl merger).
+struct PromptImage {
+    uint64_t hash = 0;          // identity (KV reuse compares it: the placeholder tokens of all images are equal)
+    int      nx   = 0;          // grid of merged patches: columns
+    int      ny   = 0;          //                         rows (token i = row i / nx, column i % nx)
+    // Fills nx * ny * n_embd floats (one row per token, row-major). Only called if the image has to be prefilled
+    // (not for images that are already in the KV cache). Throws on failure.
+    std::function<void(std::vector<float> &)> embed;
 };
 
 struct EngineStats {
@@ -81,6 +96,9 @@ struct GenerateResult {
     int         n_gen            = 0;
     double      prefill_ms       = 0.0;
     double      decode_ms        = 0.0;
+    int         n_images         = 0;    // images in the prompt
+    int         n_images_encoded = 0;    // ... of them run through the vision encoder (the others were in the KV cache)
+    double      image_ms         = 0.0;  // vision encoder time (not in prefill_ms)
     MtpStats    mtp;
     std::string finish_reason    = "stop"; // "stop" | "length"
 };
@@ -104,8 +122,10 @@ public:
     // d_tokens (optional, T <= kMaxT, needs the GPU token table and GPU PLE): the same tokens in device memory;
     // embeddings and PLE rows are then gathered on the GPU and the call does not wait for the GPU. `tokens` may
     // hold placeholders in that case (they only go to token_history_, which the caller fixes up).
+    // emb_rows (optional, host, T entries): a non-null entry replaces token t's token_embd row (image embeddings);
+    // the token id (the image placeholder) still feeds the PLE n-gram hash and token_history_.
     void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true, bool logits_last_only = false,
-                       const int32_t * d_tokens = nullptr);
+                       const int32_t * d_tokens = nullptr, const float * const * emb_rows = nullptr);
 
     // Prefill an arbitrary-length prompt in fast batched chunks up to kPrefillT=256 (computes logits for final token into row 0).
     void prefill(const std::vector<int32_t> & prompt_tokens);
@@ -125,6 +145,8 @@ public:
 
     // Full streaming generation with multi-turn prefix KV reuse, greedy or lossless stochastic MTP sampling,
     // stop-token checking, and cancellation. `on_token(tok)` returns false to stop generation early (e.g. stop string or disconnect).
+    // images: one entry per run of image placeholder tokens in prompt_tokens (see PromptImage); needs
+    // EngineOptions::enable_images.
     GenerateResult generate_stream(
         const std::vector<int32_t> & prompt_tokens,
         int max_tokens,
@@ -132,7 +154,12 @@ public:
         const SamplingParams & sp,
         const std::vector<int32_t> & stop_tokens,
         const std::function<bool(int32_t)> & on_token,
-        const std::atomic<bool> * cancel_flag = nullptr);
+        const std::atomic<bool> * cancel_flag = nullptr,
+        const std::vector<PromptImage> * images = nullptr);
+
+    // Image placeholder token (<|image_pad|>) of the model, -1 if the GGUF has none.
+    int32_t image_token_id() const { return image_token_id_; }
+    bool images_enabled() const { return d_rope_tab_.ptr != nullptr; }
 
     // Enable/disable hipGraph capture for the resident trunk layers (T=1..4)
     void set_use_hip_graph(bool enable);
@@ -526,13 +553,29 @@ private:
     PinnedBuffer h_cands_pin_;     // [kMaxT, kMaxCands] LogitCandidate
     PinnedBuffer h_cand_cnts_pin_; // [kMaxT] uint32_t
 
-    // Helper: prefill a slice of tokens starting at current pos_
-    void prefill_range(const int32_t * tokens, int N);
+    // Helper: prefill a slice of tokens starting at current pos_ (emb_rows: see forward_trunk, N entries)
+    void prefill_range(const int32_t * tokens, int N, const float * const * emb_rows = nullptr);
 
     // Sequence state
     int pos_ = 0;
     int mtp_pos_ = 0;
     std::vector<int32_t> token_history_;
+
+    // Images (EngineOptions::enable_images). M-RoPE position of every KV slot on the device ([max_ctx] int4 =
+    // t, h, w, 0; read by the RoPE kernels by slot). Text tokens get t = h = w = slot - rope_delta_ (an image of
+    // nx * ny tokens advances the position by only max(nx, ny), llama.cpp / Qwen3-VL). The slots >= the last image
+    // always hold the text continuation, so decode never has to write the table; rope_tab_dirty_ = first slot that
+    // differs from the identity (INT32_MAX: none).
+    int32_t      image_token_id_ = -1;
+    DeviceBuffer d_rope_tab_;
+    int          rope_delta_ = 0;
+    int          rope_tab_dirty_ = INT32_MAX;
+    // Images in token_history_: first slot and hash, in order (KV reuse compares the hashes).
+    std::vector<int>      hist_img_start_;
+    std::vector<uint64_t> hist_img_hash_;
+    // Writes rope table entries `explicit_pos` (t, h, w) for slots [from, from + n) and the text continuation with
+    // rope_delta_ for all later slots.
+    void write_rope_tab(int from, const std::vector<int32_t> & explicit_pos);
     bool use_hip_graph_ = false;
     bool profile_enabled_ = false;
     ProfileBreakdown prof_;

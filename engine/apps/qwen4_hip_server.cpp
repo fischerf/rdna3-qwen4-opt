@@ -2,9 +2,17 @@
 #include "qwen4/engine.hpp"
 #include "qwen4/tokenizer.hpp"
 #include "qwen4/vram_guard.hpp"
+#include "vision_mtmd.hpp"
 
 #include "httplib.h"
 #include "json.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <filesystem>
+#include <functional>
+#include <new>
 
 #include <algorithm>
 #include <atomic>
@@ -73,6 +81,42 @@ std::string extract_content_text(const json & content) {
     }
     return {};
 }
+
+bool is_image_part(const json & item) {
+    if (!item.is_object()) return false;
+    const std::string t = item.value("type", "");
+    return t == "image_url" || t == "image" || t == "input_image";
+}
+
+bool content_has_image(const json & content) {
+    if (!content.is_array()) return false;
+    for (const auto & item : content) if (is_image_part(item)) return true;
+    return false;
+}
+
+// Image data of a content part: OpenAI {"type":"image_url","image_url":{"url":...}} (or a plain string),
+// {"type":"image","image":...}, {"type":"input_image","image_url":...} and Anthropic-style
+// {"type":"image","source":{"type":"base64","data":...}}. Returns the decoded file bytes.
+std::string image_part_bytes(const json & item) {
+    auto str_of = [](const json & v) -> std::string {
+        if (v.is_string()) return v.get<std::string>();
+        if (v.is_object() && v.contains("url") && v["url"].is_string()) return v["url"].get<std::string>();
+        return {};
+    };
+    std::string url;
+    if (item.contains("image_url")) url = str_of(item["image_url"]);
+    if (url.empty() && item.contains("image")) url = str_of(item["image"]);
+    if (url.empty() && item.contains("source") && item["source"].is_object()) {
+        const auto & s = item["source"];
+        if (s.contains("data") && s["data"].is_string()) url = s["data"].get<std::string>();
+        else if (s.contains("url") && s["url"].is_string()) url = s["url"].get<std::string>();
+    }
+    if (url.empty()) throw std::invalid_argument("image content part without image data");
+    return qwen4::decode_image_url(url);
+}
+
+// Appends <|vision_start|> + one placeholder per image token + <|vision_end|> for an image content part.
+using PushImageFn = std::function<void(const json & part, std::vector<int32_t> & ids)>;
 
 std::string trim_ws(const std::string & s) {
     size_t a = 0, b = s.size();
@@ -237,7 +281,8 @@ std::vector<int32_t> format_qwen4_chat_tokens(
     const json & raw_messages,
     const json & tools,
     const std::string & effort,
-    bool preserve_thinking)
+    bool preserve_thinking,
+    const PushImageFn & push_image = nullptr)
 {
     std::vector<int32_t> ids;
     auto push_tok = [&](int32_t id) { ids.push_back(id); };
@@ -245,6 +290,27 @@ std::vector<int32_t> format_qwen4_chat_tokens(
         if (s.empty()) return;
         auto v = tok.encode(s, false);
         ids.insert(ids.end(), v.begin(), v.end());
+    };
+    // render_content() of the template for system / user / tool messages: text parts concatenated, an image part
+    // becomes '<|vision_start|><|image_pad|><|vision_end|>' with the pad expanded to the image's tokens.
+    auto push_content = [&](const json & m) {
+        if (!m.contains("content")) return;
+        const json & c = m["content"];
+        if (!content_has_image(c)) { push_text(extract_content_text(c)); return; }
+        std::string buf;
+        for (const auto & item : c) {
+            if (item.is_string()) {
+                buf += item.get<std::string>();
+            } else if (is_image_part(item)) {
+                if (!push_image) throw std::invalid_argument("image input is not supported: the server was started without a vision projector (--mmproj)");
+                push_text(buf);
+                buf.clear();
+                push_image(item, ids);
+            } else if (item.is_object() && item.value("type", "") == "text") {
+                buf += item.value("text", "");
+            }
+        }
+        push_text(buf);
     };
 
     const int32_t im_start = tok.im_start_id();
@@ -342,7 +408,7 @@ std::vector<int32_t> format_qwen4_chat_tokens(
             push_tok(im_start);
             push_text(role);
             push_nl();
-            push_text(text);
+            push_content(m);
             push_tok(im_end);
             push_nl();
         } else if (role == "assistant") {
@@ -406,7 +472,7 @@ std::vector<int32_t> format_qwen4_chat_tokens(
             push_tok(im_start);
             push_text("tool");
             push_nl();
-            push_text(text);
+            push_content(m);
             push_nl();
             push_tok(im_end);
             push_nl();
@@ -663,6 +729,10 @@ int main(int argc, char ** argv) {
     bool default_thinking  = true;
     bool preserve_thinking = true;
 
+    // Vision (image input): llama.cpp mtmd on the CPU or the GPU (--vision-device), see vision_mtmd.hpp
+    qwen4::VisionEncoder::Options vis_opts;
+    vis_opts.image_max_tokens = 1024;   // ~1 MP; the qwen3vl default (2116) costs ~4x the CPU time
+
     qwen4::SamplingParams default_sp;
     default_sp.temp             = 1.0f;
     default_sp.top_p            = 0.95f;
@@ -707,7 +777,18 @@ int main(int argc, char ** argv) {
             preserve_thinking = true;
         } else if (a == "--no-reasoning-preserve") {
             preserve_thinking = false;
-        } else if (a == "-h" || a == "--help") {
+        } else if (a == "--mmproj") vis_opts.mmproj = need("--mmproj");
+        else if (a == "--vision-lib") vis_opts.lib_dir = need("--vision-lib");
+        else if (a == "--vision-threads") vis_opts.n_threads = std::atoi(need("--vision-threads"));
+        else if (a == "--image-max-tokens") vis_opts.image_max_tokens = std::atoi(need("--image-max-tokens"));
+        else if (a == "--image-min-tokens") vis_opts.image_min_tokens = std::atoi(need("--image-min-tokens"));
+        else if (a == "--vision-verbose") vis_opts.verbose = true;
+        else if (a == "--vision-device") {
+            const std::string d = need("--vision-device");
+            if (d != "cpu" && d != "gpu") { std::fprintf(stderr, "--vision-device: cpu or gpu\n"); return 1; }
+            vis_opts.use_gpu = d == "gpu";
+        }
+        else if (a == "-h" || a == "--help") {
             std::printf(
                 "qwen4_hip_server — Bespoke RDNA3 (gfx1100) HIP OpenAI-compatible server for Qwen4-35B-A3B\n"
                 "Usage: qwen4_hip_server [options]\n"
@@ -723,12 +804,32 @@ int main(int argc, char ** argv) {
                 "  --vram-margin <MiB>        VRAM safety margin for desktop GPU (default: 1792)\n"
                 "  --temp / --top-p / --top-k / --min-p / --presence-penalty / --repeat-penalty\n"
                 "  --reasoning <on|off>       Default thinking mode (default: on)\n"
-                "  --reasoning-preserve       Keep reasoning_content in multi-turn history\n");
+                "  --reasoning-preserve       Keep reasoning_content in multi-turn history\n"
+                "  --mmproj <path>            Vision projector (mmproj-*.gguf): image input\n"
+                "  --vision-device <cpu|gpu>  Where the image encoder runs (default: cpu = no VRAM). gpu = Vulkan on the\n"
+                "                             engine's GPU if the VRAM left after loading the model holds it, else the CPU\n"
+                "  --vision-lib <dir>         llama.cpp release folder with mtmd/llama/ggml DLLs (default: <exe dir>\\llama.cpp)\n"
+                "  --vision-threads <N>       CPU threads of the vision encoder (default: hardware threads / 2)\n"
+                "  --image-max-tokens <N>     Image size cap in tokens (32x32 px each; default: 1024)\n"
+                "  --image-min-tokens <N>     Upscale small images to at least N tokens (default: model's)\n");
             return 0;
         }
     }
 
     if (n_draft <= 0) opts.enable_mtp = false;
+    if (!vis_opts.mmproj.empty()) {
+        opts.enable_images = true;
+        vis_opts.text_model = model_path;
+        if (vis_opts.lib_dir.empty()) {
+#ifdef _WIN32
+            wchar_t exe_w[32768];
+            const DWORD n = GetModuleFileNameW(nullptr, exe_w, 32768);
+            vis_opts.lib_dir = (std::filesystem::path(std::wstring(exe_w, n)).parent_path() / "llama.cpp").string();
+#else
+            vis_opts.lib_dir = (std::filesystem::canonical("/proc/self/exe").parent_path() / "llama.cpp").string();
+#endif
+        }
+    }
 
     std::printf("[qwen4_hip_server] Loading GGUF tokenizer from %s ...\n", model_path.c_str());
     qwen4::Qwen4Tokenizer tokenizer;
@@ -739,6 +840,85 @@ int main(int argc, char ** argv) {
     qwen4::Qwen4Engine engine;
     engine.load(model_path, opts);
     engine.set_use_hip_graph(use_graph);
+
+    // Vision encoder (optional: the server runs text-only if it cannot be loaded)
+    qwen4::VisionEncoder vision;
+    bool vision_on = false;
+    const int32_t vision_start_id = tokenizer.token_id("<|vision_start|>");
+    const int32_t vision_end_id   = tokenizer.token_id("<|vision_end|>");
+    const int32_t image_pad_id    = tokenizer.token_id("<|image_pad|>");
+    // GPU encoder only where it fits into the VRAM the engine left free (WDDM budget of this process): it must never
+    // push the engine's own memory into system RAM. Before loading: the projector's weights alone must fit with a
+    // reserve; after loading (weights + compute buffers allocated by the warmup): the process must still be within
+    // its budget with the reserve left, else the encoder is unloaded and loaded again on the CPU.
+    auto init_vision = [&](std::string & verr) -> bool {
+        constexpr size_t kReserveMiB = 256;
+        if (!vis_opts.use_gpu) return vision.init(vis_opts, verr);
+        auto cpu_opts = vis_opts;
+        cpu_opts.use_gpu = false;
+        vis_opts.gpu_pci_id = qwen4::VramGuard::pci_bus_id(0);
+        const auto wm = qwen4::VramGuard::query_wddm(0);
+        std::error_code fec;
+        const size_t weights_mib = (size_t)(std::filesystem::file_size(vis_opts.mmproj, fec) >> 20);
+        const size_t headroom = wm.ok && wm.budget_mib > wm.local_mib ? wm.budget_mib - wm.local_mib : 0;
+        if (wm.ok && headroom < weights_mib + kReserveMiB) {
+            std::printf("[vision] GPU: not enough VRAM (headroom %zu MiB, the projector alone needs %zu MiB + %zu reserve)"
+                        " -> encoder on the CPU\n", headroom, weights_mib, kReserveMiB);
+            return vision.init(cpu_opts, verr);
+        }
+        if (!vision.init(vis_opts, verr)) return false;
+        if (!vision.on_gpu()) return true;   // describe() says why
+        const auto wm2 = qwen4::VramGuard::query_wddm(0);
+        if (!wm2.ok) return true;
+        const size_t used = wm2.local_mib > wm.local_mib ? wm2.local_mib - wm.local_mib : 0;
+        if (wm2.local_mib + kReserveMiB > wm2.budget_mib) {
+            std::printf("[vision] GPU: the encoder took %zu MiB, VRAM headroom left %lld MiB (< %zu reserve)"
+                        " -> encoder on the CPU\n", used, (long long)wm2.budget_mib - (long long)wm2.local_mib, kReserveMiB);
+            vision.reset();
+            return vision.init(cpu_opts, verr);
+        }
+        std::printf("[vision] GPU: the encoder takes %zu MiB VRAM, headroom left %zu MiB\n", used,
+                    wm2.budget_mib - wm2.local_mib);
+        return true;
+    };
+    if (!vis_opts.mmproj.empty()) {
+        std::string verr;
+        const auto tv0 = std::chrono::steady_clock::now();
+        if (!engine.images_enabled()) {
+            std::printf("[vision] OFF: the engine cannot take images (see the engine log above)\n");
+        } else if (vision_start_id < 0 || vision_end_id < 0 || image_pad_id != engine.image_token_id()) {
+            std::printf("[vision] OFF: vocabulary has no <|vision_start|>/<|vision_end|>/<|image_pad|> = image token %d\n",
+                        engine.image_token_id());
+        } else if (!init_vision(verr)) {
+            std::printf("[vision] OFF: %s\n", verr.c_str());
+        } else if (vision.n_embd() != (int)engine.config().n_embd) {
+            std::printf("[vision] OFF: projector output %d != n_embd %d\n", vision.n_embd(), (int)engine.config().n_embd);
+        } else {
+            vision_on = true;
+            std::printf("[vision] ready in %.1f s: %s\n",
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count(),
+                        vision.describe().c_str());
+        }
+        std::fflush(stdout);
+    }
+    // Rendering of image content parts (nullptr without vision: such requests get a 400)
+    auto make_push_image = [&](std::vector<qwen4::PromptImage> & imgs) -> PushImageFn {
+        if (!vision_on) return nullptr;
+        return [&vision, &imgs, vision_start_id, vision_end_id, image_pad_id](const json & part, std::vector<int32_t> & ids) {
+            const auto img = vision.prepare(image_part_bytes(part));
+            ids.push_back(vision_start_id);
+            ids.insert(ids.end(), (size_t)img.nx * img.ny, image_pad_id);
+            ids.push_back(vision_end_id);
+            qwen4::PromptImage pi;
+            pi.hash = img.hash;
+            pi.nx = img.nx;
+            pi.ny = img.ny;
+            qwen4::VisionEncoder * v = &vision;
+            const uint64_t h = img.hash;
+            pi.embed = [v, h](std::vector<float> & out) { v->embed(h, out); };
+            imgs.push_back(std::move(pi));
+        };
+    };
 
     // Warmup hipGraph capture (tiny 4-token run) so first real HTTP request has zero graph-capture latency!
     if (use_graph) {
@@ -793,7 +973,8 @@ int main(int argc, char ** argv) {
                     {"object", "model"},
                     {"created", unix_now()},
                     {"owned_by", "rdna3-qwen4-opt"},
-                    {"max_model_len", opts.max_ctx}
+                    {"max_model_len", opts.max_ctx},
+                    {"capabilities", vision_on ? json::array({"completion", "multimodal"}) : json::array({"completion"})}
                 }
             })}
         };
@@ -807,6 +988,8 @@ int main(int argc, char ** argv) {
         json j = {
             {"model_alias", alias},
             {"total_slots", 1},
+            {"modalities", {{"vision", vision_on}, {"audio", false}}},
+            {"vision_device", vision_on ? (vision.on_gpu() ? "gpu" : "cpu") : "off"},
             {"default_generation_settings", {
                 {"n_ctx", opts.max_ctx},
                 {"n_predict", -1},
@@ -868,6 +1051,8 @@ int main(int argc, char ** argv) {
             os << "# TYPE qwen4_prefill_tps_avg gauge\n"
                << "qwen4_prefill_tps_avg " << (pus > 0 ? (double)pt / ((double)pus * 1e-6) : 0.0) << "\n";
         }
+        os << "# TYPE qwen4_vision_device gauge\n"   // image encoder: 0 = off, 1 = CPU, 2 = GPU
+           << "qwen4_vision_device " << (vision_on ? (vision.on_gpu() ? 2 : 1) : 0) << "\n";
         const auto wm = qwen4::VramGuard::query_wddm(0);
         if (wm.ok) {
             // Windows only: WDDM budget/usage of this process. spill = usage over budget = GPU memory WDDM keeps in
@@ -966,6 +1151,10 @@ int main(int argc, char ** argv) {
                     gr.n_prompt_total - gr.n_prompt_reused, gr.prefill_ms, p_tps, gr.n_gen, gr.decode_ms, d_tps, acc,
                     gr.finish_reason.c_str(), (unsigned long long)gr.mtp.draft_extra_accepted,
                     (unsigned long long)gr.mtp.draft_extra_proposed);
+        if (gr.n_images > 0) {
+            std::printf("[vision] %s images=%d encoded=%d encode=%.0fms\n", tag.c_str(), gr.n_images,
+                        gr.n_images_encoded, gr.image_ms);
+        }
         std::fflush(stdout);
     };
     auto log_tag_of = [](const char * ep, const httplib::Request & req) -> std::string {
@@ -1106,9 +1295,18 @@ int main(int argc, char ** argv) {
         const std::string req_id = make_req_id("chatcmpl");
         const int64_t created = unix_now();
 
-        const auto prompt_ids = format_qwen4_chat_tokens(
-            tokenizer, body["messages"], active_tools, effort, preserve_thinking);
+        std::vector<qwen4::PromptImage> images;
+        std::vector<int32_t> prompt_ids;
+        try {
+            prompt_ids = format_qwen4_chat_tokens(
+                tokenizer, body["messages"], active_tools, effort, preserve_thinking, make_push_image(images));
+        } catch (const std::exception & e) {
+            res.status = 400;
+            res.set_content(json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
         if (reject_prompt_too_long(res, prompt_ids.size(), opts.max_ctx)) return;
+        const std::vector<qwen4::PromptImage> * images_arg = images.empty() ? nullptr : &images;
         const std::vector<int32_t> stop_ids = {tokenizer.eos_id(), tokenizer.eot_id(), tokenizer.im_end_id()};
         const int32_t think_end_id = tokenizer.think_end();
         const int32_t tc_start_id  = tokenizer.token_id("<tool_call>");
@@ -1171,7 +1369,7 @@ int main(int argc, char ** argv) {
                         content_text += stop_filt.push(piece, hit_stop);
                         return !hit_stop;
                     },
-                    &g_shutdown);
+                    &g_shutdown, images_arg);
 
                 std::string tail = u8.flush();
                 if (in_thinking) {
@@ -1243,7 +1441,7 @@ int main(int argc, char ** argv) {
         // SSE streaming response (streams reasoning_content, content, AND OpenAI delta.tool_calls!)
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&, log_tag, prompt_ids, max_tokens, sp, stop_strs, stop_ids, enable_thinking, has_tools, tool_schemas,
+            [&, log_tag, prompt_ids, images, max_tokens, sp, stop_strs, stop_ids, enable_thinking, has_tools, tool_schemas,
              include_usage, req_model, req_id, created, think_end_id, tc_start_id, tc_end_id](size_t, httplib::DataSink & sink) -> bool {
                 std::lock_guard<std::mutex> lk(engine_mtx);
                 const std::vector<int32_t> run_ids = prompt_for_engine(engine, tokenizer, prompt_ids);
@@ -1333,7 +1531,7 @@ int main(int argc, char ** argv) {
                             if (!safe.empty() && !emit_delta("content", safe)) return false;
                             return !hit_stop;
                         },
-                        &g_shutdown);
+                        &g_shutdown, images.empty() ? nullptr : &images);
 
                     std::string tail = u8.flush();
                     if (in_thinking) {
